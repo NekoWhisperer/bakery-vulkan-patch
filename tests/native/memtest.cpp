@@ -349,7 +349,7 @@ int rtContextCreate(H*); int rtContextDestroy(H); void rtContextGetErrorString(H
 int rtContextSetEntryPointCount(H, unsigned); int rtContextSetRayTypeCount(H, unsigned); int rtContextSetRayGenerationProgram(H, unsigned, H);
 int rtContextSetMissProgram(H, unsigned, H); int rtContextLaunch2D(H, unsigned, size_t, size_t); int rtContextDeclareVariable(H, const char*, H*);
 int rtContextRemoveVariable(H, H); int rtGeometryInstanceDeclareVariable(H, const char*, H*); int rtVariableSetObject(H, H); int rtVariableSet1i(H, int);
-int rtVariableSet3f(H, float, float, float); int rtVariableSet4fv(H, const float*); int rtVariableSetMatrix3x3fv(H, int, const float*);
+int rtVariableSet1f(H, float); int rtVariableSet3f(H, float, float, float); int rtVariableSet4fv(H, const float*); int rtVariableSetMatrix3x3fv(H, int, const float*);
 int rtProgramCreateFromPTXFile(H, const char*, const char*, H*); int rtBufferCreate(H, unsigned, H*); int rtBufferSetFormat(H, unsigned);
 int rtBufferSetElementSize(H, size_t); int rtBufferSetSize1D(H, size_t); int rtBufferSetSize2D(H, size_t, size_t); int rtBufferSetSize3D(H, size_t, size_t, size_t);
 int rtBufferSetMipLevelCount(H, unsigned); int rtBufferMap(H, void**); int rtBufferMapEx(H, unsigned, unsigned, void*, void**); int rtBufferUnmap(H);
@@ -360,10 +360,11 @@ int rtGroupSetChildCount(H, unsigned); int rtGroupSetChild(H, unsigned, H); int 
 int rtGeometryInstanceSetMaterialCount(H, unsigned); int rtGeometryInstanceSetMaterial(H, unsigned, H); int rtMaterialCreate(H, H*);
 int rtMaterialSetAnyHitProgram(H, unsigned, H); int rtMaterialSetClosestHitProgram(H, unsigned, H); int rtGeometryCreate(H, H*); int rtGeometryTrianglesCreate(H, H*);
 int rtGeometrySetPrimitiveCount(H, unsigned); int rtGeometrySetBoundingBoxProgram(H, H); int rtGeometrySetIntersectionProgram(H, H);
+int rtAccelerationSetProperty(H, const char*, const char*); int rtGeometryDeclareVariable(H, const char*, H*);
 int rtGeometryTrianglesSetAttributeProgram(H, H); int rtGeometryTrianglesSetVertices(H, unsigned, H, size_t, size_t, unsigned);
 int rtGeometryTrianglesSetTriangleIndices(H, H, size_t, size_t, unsigned);
 }
-enum { FLOAT3 = 0x103, FLOAT4 = 0x104, INT1 = 0x115, INT3 = 0x117, UINT3 = 0x11B, UB2 = 0x10A, UB4 = 0x10C, HALF4 = 0x123, USER = 0x11D };
+enum { FLOAT1 = 0x101, FLOAT3 = 0x103, FLOAT4 = 0x104, INT1 = 0x115, INT3 = 0x117, UINT3 = 0x11B, UB2 = 0x10A, UB4 = 0x10C, HALF4 = 0x123, USER = 0x11D };
 
 // Like Bakery, the scenes ignore failed calls and use whatever handle they got.
 static int gErrors;
@@ -487,10 +488,37 @@ struct Scene {
         ok(rtGeometryGroupCreate(c, &root));
         ok(rtAccelerationCreate(c, &accel));
         ok(rtGroupSetAcceleration(root, accel));
-        ok(rtGroupSetChildCount(root, custom ? 2 : 1));
-        for (int i = 0; i < (custom ? 2 : 1); i++) {
+        ok(rtGroupSetChildCount(root, custom ? 3 : 1));
+        for (int i = 0; i < (custom ? 3 : 1); i++) {
             geom = tri;
-            if (i) {
+            if (i == 2) {
+                // a terrain that hides behind the mesh, so that the picture stays the same
+                std::vector<float> heights(9 * 9, 0.5f);
+                H map = buffer(1, FLOAT1, 9, 9, heights.data(), 2 * 2 * 4, 3), field;
+                void* all;
+                ok(rtBufferMapEx(map, 0, 0, nullptr, &all));
+                if (all) {
+                    memcpy(all, heights.data(), 9 * 9 * 4);
+                    ok(rtBufferUnmap(map));
+                }
+                sampler(map, 0);
+                int id = 0;
+                ok(rtTextureSamplerGetId(samplers.back(), &id));
+                samplers.pop_back();
+                ok(rtGeometryCreate(c, &geom));
+                ok(rtGeometrySetPrimitiveCount(geom, 1));
+                ok(rtGeometrySetBoundingBoxProgram(geom, program("heightfield.ptx", "bbox")));
+                ok(rtGeometrySetIntersectionProgram(geom, program("heightfield.ptx", "intersect")));
+                ok(rtAccelerationSetProperty(accel, "refit", "0"));
+                ok(rtGeometryDeclareVariable(geom, "heightmap", &field));
+                ok(rtVariableSet1i(field, id));
+                ok(rtGeometryDeclareVariable(geom, "heightmapMaxMip", &field));
+                ok(rtVariableSet1f(field, 2));
+                ok(rtGeometryDeclareVariable(geom, "heightmapMin", &field));
+                ok(rtVariableSet3f(field, -3, 1.5f, -3));
+                ok(rtGeometryDeclareVariable(geom, "heightmapMax", &field));
+                ok(rtVariableSet3f(field, 3, 2, 3));
+            } else if (i) {
                 ok(rtGeometryCreate(c, &geom));
                 ok(rtGeometrySetPrimitiveCount(geom, 2));
                 ok(rtGeometrySetBoundingBoxProgram(geom, program("trimesh.ptx", "bbox")));

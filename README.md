@@ -1,7 +1,8 @@
 # Bakery 1.97 on AMD (Vulkan ray tracing)
 
-This package replaces one file of Bakery: `optix.6.0.0.dll`, the Nvidia library that Bakery's
-lightmapper uses to reach the GPU. The replacement does the same work through Vulkan ray tracing.
+This package replaces two files of Bakery: `optix.6.0.0.dll` (RTX mode) and `optix.1.dll` (non-RTX mode), the Nvidia
+libraries that Bakery's lightmappers use to reach the GPU. Both replacements are the same DLL, which does the work
+through Vulkan ray tracing.
 No Bakery script is changed.
 
 Requirements: 64-bit Windows, a current graphics driver, and a GPU with hardware ray tracing
@@ -11,32 +12,48 @@ Requirements: 64-bit Windows, a current graphics driver, and a GPU with hardware
 
 1. Import Bakery first, if it is not in the project yet.
 2. In Unity, choose **Assets > Import Package > Custom Package** and select
-   `BakeryVulkan-AMD-v0.5.0.unitypackage`. Keep every item ticked and click **Import**.
-   This overwrites Bakery's `optix.6.0.0.dll`. Your backup is the Bakery package itself.
-   (By hand instead: with Unity closed, copy the DLL from the zip into
-   `Assets/Editor/x64/Bakery/`, and leave the `.meta` file as it is.)
+   `BakeryVulkan-AMD-v0.6.0.unitypackage`. Keep every item ticked and click **Import**.
+   This overwrites Bakery's `optix.6.0.0.dll` and `optix.1.dll`. Your backup is the Bakery package itself.
+   (By hand instead: with Unity closed, copy both DLLs from the zip into
+   `Assets/Editor/x64/Bakery/`, and leave the `.meta` files as they are.)
 3. Run **Bakery > Utilities > Detect optimal settings**
    (it can be under **Tools > Bakery**).
 4. The result should be:
    - RTX ray-tracing: **yes**
-   - Non-RTX ray-tracing: no
+   - Non-RTX ray-tracing: **yes**
    - OptiX 5.1, 6.0 and 7.2 denoisers: no
    - OpenImageDenoise: **yes**
    - OpenImageDenoise2 (CUDA): no
 5. Click **Set recommended as default**, not OK. OK shows the result without applying it.
+   When Bakery asks whether your GPU has RT cores, answer **Yes**.
 6. Bake a small scene first.
 
 If Bakery says "This scene has RTX disabled", choose **Always enable**.
 
 ## Settings that must stay this way
 
-- **RTX mode: on.** The non-RTX mode uses a different Nvidia library, which is not replaced.
 - **Denoiser: OpenImageDenoise.** It runs on the CPU. The OptiX denoisers and
   OpenImageDenoise2 (CUDA) need an Nvidia card.
-- **Terrain optimization: off.** Bakery itself does not support it in RTX mode, and the bake stops with
-  "Error 1281". "Set recommended as default" does not turn it off in a scene that already exists:
-  set **Settings mode** to **Advanced**, open **Performance**, untick **Terrain optimization**, and
-  repeat this for each scene with a terrain.
+- **RTX mode and Terrain optimization: never both on.** Bakery itself does not support that, and the bake stops with
+  "Error 1281". Use RTX mode, unless you want Terrain optimization (see below). Both are per scene, and "Set
+  recommended as default" does not change them in a scene that already exists: set **Settings mode** to **Advanced**
+  and open **Performance**.
+
+## Terrain optimization
+
+For scenes with large terrains. Bakery then hands over a height map instead of millions of triangles, so each step
+starts much sooner and needs far less video memory. Tracing rays against the terrain itself can be slower, so
+compare both ways once for your scene.
+
+- First, if you come from version 0.5.0 or older: run **Bakery > Utilities > Detect optimal settings** again, check that it says
+  "Non-RTX ray-tracing: yes", and click **OK**. Without this, Bakery turns RTX mode back on when you click Render, and
+  after "Always enable" it does so without asking.
+- To use it: **Settings mode: Advanced**, open **Performance**, tick **Terrain optimization**. Bakery turns RTX mode
+  off by itself. This also asks to export the scene again, so keep "Export geometry and maps" ticked.
+- To go back: tick **RTX mode**. Bakery turns Terrain optimization off by itself.
+- Limits of Bakery: painted terrain holes are ignored, and a terrain cannot be part of a Bakery lightmap group.
+- Bakery's terrain programs treat slopes as much steeper than they are, which darkens bounced light and moves sample
+  points. This package corrects that, so the result matches RTX mode.
 
 ## If something goes wrong
 
@@ -65,11 +82,16 @@ make the bake much slower. The setting applies from the next time you click Rend
 
 ## Going back to an earlier version
 
-Close Unity and open it again, then import `BakeryVulkan-AMD-v0.4.0.unitypackage` (or `-v0.3.0`, `-v0.2.0`, `-v0.1.0`). It puts the
-earlier DLL back in the same place. The log file shows which version ran: "BakeryVulkan 0.5.0", "BakeryVulkan 0.4.0"
-and so on.
+Close Unity and open it again, then import `BakeryVulkan-AMD-v0.5.0.unitypackage` (or `-v0.4.0`, `-v0.3.0`, `-v0.2.0`, `-v0.1.0`). It puts the
+earlier DLL back in the same place. The log file shows which version ran: "BakeryVulkan 0.6.0", "BakeryVulkan 0.5.0"
+and so on. Versions before 0.6.0 only have RTX mode, so turn it on before you go back.
 
-In the git repository, the tags `v0.1.0` to `v0.5.0` are these versions.
+In the git repository, the tags `v0.1.0` to `v0.6.0` are these versions.
+
+## What changed in version 0.6.0
+
+- Bakery's non-RTX mode works, and with it Terrain optimization. Ordinary meshes still use the triangle hardware there.
+- RTX mode is unchanged.
 
 ## What changed in version 0.5.0
 
@@ -109,7 +131,7 @@ can replace the DLL itself. The checksums detect damage, not deliberate tamperin
 
 ## Uninstall
 
-Import Bakery's own package again with only `optix.6.0.0.dll` ticked, then delete
+Import Bakery's own package again with only `optix.6.0.0.dll` and `optix.1.dll` ticked, then delete
 `Assets/BakeryVulkan`. You can also delete `%LOCALAPPDATA%\BakeryVulkan`.
 
 ## What was tested
@@ -117,12 +139,14 @@ Import Bakery's own package again with only `optix.6.0.0.dll` ticked, then delet
 Bakery's own unmodified lightmapper was run with this library on a software Vulkan device, because
 no AMD card was available. An earlier version was confirmed working by its first user on an RX 6700 XT.
 That user
-reports that version 0.3.0 stopped the stutter there, and version 0.4.0 ran there without errors. Version 0.5.0 has not run on a
-real AMD GPU yet, so the time it saves is not measured.
+reports that version 0.3.0 stopped the stutter there, and that version 0.5.0 cut a bake with a 34 million triangle terrain from 24 to 17
+minutes. Version 0.6.0 has not run on a real AMD GPU yet, so the speed of Terrain optimization there is not known.
 
-- Version 0.5.0 gives byte-identical files to the earlier versions in 23 test passes (33 files), also when the memory that
+- In RTX mode, version 0.6.0 gives byte-identical files to the earlier versions in 23 test passes (33 files), also when the memory that
   Bakery fills starts with garbage. It also passed with every allocation of the DLL guarded against
   overruns and use after free.
+- In non-RTX mode, 22 light and mixing passes match RTX mode. On a test terrain, sun, sky, AO, bounce light and
+  sample points match a bake of the same terrain as a mesh.
 - `tests/native` runs the DLL's code under AddressSanitizer, and makes Vulkan calls and allocations fail one at a time.
 - A terrain of 24.5 million triangles bakes with a simulated limit of 2 GB for one block. Version 0.2.0 fails there.
 

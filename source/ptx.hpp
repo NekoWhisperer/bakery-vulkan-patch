@@ -87,7 +87,7 @@ typedef std::shared_ptr<ProgramInfo> ProgramRef;
 struct HitKind {
     bool triangles = true;
     ProgramRef attrib;              // triangles only, may be null
-    ProgramRef isect;               // custom primitives only
+    ProgramRef isect;               // custom primitives, and triangles of meshes that bring their own intersection program
     Vec<ProgramRef> anyHit;     // per ray type
     Vec<ProgramRef> closestHit; // per ray type
 };

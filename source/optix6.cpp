@@ -13,7 +13,7 @@
 #include <set>
 #include <sstream>
 
-static const char* kVersion = "0.5.0";
+static const char* kVersion = "0.6.0";
 typedef size_t RTsize;
 enum RTresult {
     RT_SUCCESS = 0, RT_ERROR_INVALID_CONTEXT = 0x500, RT_ERROR_INVALID_VALUE = 0x501, RT_ERROR_MEMORY_ALLOCATION_FAILED = 0x502,
@@ -133,6 +133,8 @@ struct Material : Obj {
 };
 
 struct GeometryBase : Obj {
+    VarMap vars;
+    bool triangles;                 // traced by the triangle hardware
     uint32_t prims = 0;
     Program* bbox = nullptr;
     Program* isect = nullptr;
@@ -141,7 +143,7 @@ struct GeometryBase : Obj {
     Buffer* ib = nullptr;
     uint32_t vcount = 0;
     size_t voff = 0, vstride = 0, ioff = 0, istride = 0;
-    GeometryBase(ObjType t, Ctx* c) : Obj(t, c) {}
+    GeometryBase(ObjType t, Ctx* c) : Obj(t, c), triangles(t == T_TRIANGLES) {}
 };
 
 struct Instance : Obj {
@@ -220,6 +222,7 @@ struct Ctx : Obj {
     uint32_t descTex = 0;
     uint64_t launches = 0;
     uint32_t partSize = 500000;     // triangles in one ray tracing structure
+    bool boxesOnly = false;         // never use the triangle hardware for meshes with their own intersection program
     size_t directSize = 1 << 20;    // buffers from this size on are mapped in memory that the GPU can access
 
     explicit Ctx(const GpuDeviceInfo& d) : Obj(T_CONTEXT, nullptr), priority(bakeryPriority()), gpu(d, priority.low) {
@@ -229,6 +232,7 @@ struct Ctx : Obj {
             partSize = std::max(1, atoi(b));
             directSize = 1;
         }
+        boxesOnly = GetEnvironmentVariableA("BAKERYVK_BOXES", b, sizeof(b));                    // for tests
         sink = gpu.createBuffer(4096, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, Gpu::Local);
         try {
             vkCmdFillBuffer(gpu.begin(), sink.buf, 0, VK_WHOLE_SIZE, 0);
@@ -732,6 +736,12 @@ struct Ctx : Obj {
             if (it != gi->vars.end()) {
                 return it->second;
             }
+            if (gi->geom) {
+                it = gi->geom->vars.find(n);
+                if (it != gi->geom->vars.end()) {
+                    return it->second;
+                }
+            }
         }
         auto it = vars.find(n);
         return it == vars.end() ? nullptr : it->second;
@@ -938,13 +948,43 @@ struct Ctx : Obj {
         }
     }
 
+    // Bakery's non-RTX lightmapper traces ordinary meshes with its own trimesh*.ptx programs. The hardware can still
+    // find the triangles, and the program then only checks the ones that were found.
+    void findTriangles(Instance* gi) {
+        GeometryBase* g = gi->geom;
+        if (g->type != T_GEOMETRY) {
+            return;
+        }
+        g->triangles = false;
+        g->vb = g->ib = nullptr;
+        if (boxesOnly || !g->prims || !g->isect || g->isect->info->mod->file.compare(0, 7, "trimesh")) {
+            return;
+        }
+        Variable* v = lookup("vertex_buffer", gi);
+        Variable* i = lookup("index_buffer", gi);
+        if (!v || !i || !v->obj || !i->obj || v->obj->type != T_BUFFER || i->obj->type != T_BUFFER) {
+            return;
+        }
+        Buffer* vb = (Buffer*)v->obj;
+        Buffer* ib = (Buffer*)i->obj;
+        size_t stride = vb->elementSize();
+        if (stride < 12 || stride % 4 || ib->elementSize() != 12 || ib->bytes() / 12 < g->prims || vb->bytes() < stride || vb->bytes() / stride > UINT32_MAX) {
+            return;
+        }
+        g->vb = vb;
+        g->ib = ib;
+        g->vstride = stride;
+        g->vcount = (uint32_t)(vb->bytes() / stride);
+        g->triangles = true;
+    }
+
     // Finished parts are in the list even if a later one fails.
     void buildBlas(Instance* gi, BlasList& out) {
         GeometryBase* g = gi->geom;
         VkAccelerationStructureGeometryKHR ag{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR};
         // light filters multiply their colour in the any-hit program, so each triangle must be reported only once
         ag.flags = VK_GEOMETRY_NO_DUPLICATE_ANY_HIT_INVOCATION_BIT_KHR;
-        if (g->type == T_TRIANGLES) {
+        if (g->triangles) {
             if (!g->vb) {
                 throw std::runtime_error("triangle geometry without vertices");
             }
@@ -1036,10 +1076,11 @@ struct Ctx : Obj {
             if (!used.insert(g).second) {
                 continue;
             }
+            findTriangles(gi);
             // custom geometry depends on arbitrary variables, so it is always rebuilt
             std::pair<uint64_t, uint64_t> ver(g->vb ? g->vb->version : 0, g->ib ? g->ib->version : 0);
             auto old = s.blas.find(g);
-            if (g->type == T_TRIANGLES && old != s.blas.end() && s.blasVersion.count(g) && s.blasVersion[g] == ver) {
+            if (g->triangles && old != s.blas.end() && s.blasVersion.count(g) && s.blasVersion[g] == ver) {
                 continue;
             }
             // every structure stays owned by the scene, so that nothing is lost if a build fails half-way
@@ -1262,7 +1303,7 @@ struct Ctx : Obj {
                 if (!g) {
                     throw std::runtime_error("a geometry instance has no geometry");
                 }
-                k.triangles = g->type == T_TRIANGLES;
+                k.triangles = g->triangles;
                 k.attrib = g->attrib ? g->attrib->info : nullptr;
                 k.isect = g->isect ? g->isect->info : nullptr;
                 if (gi->mats.size() > 1) {
@@ -1639,6 +1680,37 @@ API rtVariableSetObject(Variable* v, Obj* o) {
 }
 
 // ---- programs
+// Bakery's height map programs compute the normal in a box of size 1 and never bring it to world size. Slopes then look
+// much steeper than they are, which moves sample points away and drops bounced light.
+static void scaleHeightmapNormal(std::string& text) {
+    if (text.find("heightmapMin[12]") == std::string::npos || text.find("heightmapMax[12]") == std::string::npos || text.find("normal[12]") == std::string::npos) {
+        return;
+    }
+    static const char* const kDeclare = ".reg .f32 %fbvk<16>;\n";
+    static const char* const kScale =
+        "ld.global.f32 %fbvk0, [heightmapMin];\nld.global.f32 %fbvk1, [heightmapMin+4];\nld.global.f32 %fbvk2, [heightmapMin+8];\n"
+        "ld.global.f32 %fbvk3, [heightmapMax];\nld.global.f32 %fbvk4, [heightmapMax+4];\nld.global.f32 %fbvk5, [heightmapMax+8];\n"
+        "sub.f32 %fbvk3, %fbvk3, %fbvk0;\nsub.f32 %fbvk4, %fbvk4, %fbvk1;\nsub.f32 %fbvk5, %fbvk5, %fbvk2;\n"
+        // slope = height / width, so x is multiplied by height / width of the box, and so is z
+        "div.rn.f32 %fbvk3, %fbvk4, %fbvk3;\ndiv.rn.f32 %fbvk5, %fbvk4, %fbvk5;\n"
+        "ld.global.f32 %fbvk6, [normal];\nld.global.f32 %fbvk7, [normal+4];\nld.global.f32 %fbvk8, [normal+8];\n"
+        "mul.f32 %fbvk6, %fbvk6, %fbvk3;\nmul.f32 %fbvk8, %fbvk8, %fbvk5;\n"
+        "mul.f32 %fbvk9, %fbvk6, %fbvk6;\nfma.rn.f32 %fbvk9, %fbvk7, %fbvk7, %fbvk9;\nfma.rn.f32 %fbvk9, %fbvk8, %fbvk8, %fbvk9;\n"
+        "sqrt.rn.f32 %fbvk9, %fbvk9;\nrcp.rn.f32 %fbvk9, %fbvk9;\n"
+        "mul.f32 %fbvk6, %fbvk6, %fbvk9;\nmul.f32 %fbvk7, %fbvk7, %fbvk9;\nmul.f32 %fbvk8, %fbvk8, %fbvk9;\n"
+        "st.global.f32 [normal], %fbvk6;\nst.global.f32 [normal+4], %fbvk7;\nst.global.f32 [normal+8], %fbvk8;\n";
+    size_t p = text.find("_rt_report_intersection");
+    size_t body = p == std::string::npos ? p : text.rfind("\n{", p);
+    if (body == std::string::npos) {
+        return;
+    }
+    while (p != std::string::npos) {
+        size_t line = text.rfind('\n', p) + 1;
+        text.insert(line, kScale);
+        p = text.find("_rt_report_intersection", p + strlen(kScale) + 1);
+    }
+    text.insert(body + 2, std::string("\n") + kDeclare);
+}
 API rtProgramCreateFromPTXFile(Ctx* c, const char* file, const char* entry, Program** out) {
     CLEAR(out);
     NEED(c && file && entry && out);
@@ -1660,6 +1732,9 @@ API rtProgramCreateFromPTXFile(Ctx* c, const char* file, const char* entry, Prog
                 f.seekg(0);
                 if (!f.read(&text[0], (std::streamsize)text.size())) {
                     return failure(c, "rtProgramCreateFromPTXFile", std::string("cannot read ") + file, RT_ERROR_FILE_NOT_FOUND);
+                }
+                if (!strncmp(file, "heightfield", 11)) {
+                    scaleHeightmapNormal(text);
                 }
                 mod = PtxModule::parse(file, text);
             }
@@ -1802,7 +1877,7 @@ API rtBufferDestroy(Buffer* b) {
             ((Variable*)o.get())->obj = nullptr;
         } else if (o->type == T_SAMPLER && ((Sampler*)o.get())->buffer == b) {
             ((Sampler*)o.get())->buffer = nullptr;
-        } else if (o->type == T_TRIANGLES) {
+        } else if (o->type == T_TRIANGLES || o->type == T_GEOMETRY) {
             GeometryBase* g = (GeometryBase*)o.get();
             g->vb = g->vb == b ? nullptr : g->vb;
             g->ib = g->ib == b ? nullptr : g->ib;
@@ -1895,6 +1970,14 @@ API rtAccelerationMarkDirty(Accel* a) {
     NEED(a);
     a->dirty = true;
     return RT_SUCCESS;
+}
+API rtAccelerationSetProperty(Accel*, const char*, const char*) {
+    return RT_SUCCESS;
+}
+API rtGeometryDeclareVariable(GeometryBase* g, const char* n, Variable** v) {
+    CLEAR(v);
+    NEED(g);
+    return declare(g->vars, CTX(g), n, v);
 }
 API rtAccelerationSetBuilder(Accel*, const char*) {
     return RT_SUCCESS;
@@ -2013,7 +2096,12 @@ API rtGeometrySetBoundingBoxProgram(GeometryBase* g, Program* p) {
 API rtGeometrySetIntersectionProgram(GeometryBase* g, Program* p) {
     NEED(g);
     TR("intersection=%s", !p ? "null" : p->info->mod->file.c_str());
-    g->isect = p;
+    if (g->isect != p) {
+        g->isect = p;
+        for (auto& s : g->ctx->scenes) {
+            s.second.valid = false;
+        }
+    }
     return RT_SUCCESS;
 }
 API rtGeometryTrianglesSetAttributeProgram(GeometryBase* g, Program* p) {

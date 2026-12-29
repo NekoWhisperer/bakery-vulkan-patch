@@ -1792,21 +1792,41 @@ struct Linker {
         string id = "_d" + itos(depth) + "_r" + itos(rt);
         string rq = "rq" + id;
         protos += "void trace" + id + "(vec3 o,vec3 d,float tmin,float tmax);\n";
-        bool anyTri = false, anyBox = false, anyAh = false, anyCh = false;
+        bool anyTri = false, anyBox = false, anyAh = false, anyCh = false, anyIsect = false;
         for (auto& k : in.kinds) {
             (k.triangles ? anyTri : anyBox) = true;
-            anyAh |= k.triangles && at(k.anyHit, rt);
+            anyAh |= k.triangles && (k.isect || at(k.anyHit, rt));
+            anyIsect |= !k.triangles || k.isect;
             anyCh |= !!at(k.closestHit, rt);
         }
-        if (anyBox) {
+        if (anyIsect) {
             fns += "uint potential_" + rq + "(float t){float lim=rayQueryGetIntersectionTypeEXT(" + rq + ",true)==gl_RayQueryCommittedIntersectionNoneEXT?uintBitsToFloat(curRay[8]):rayQueryGetIntersectionTEXT(" + rq + ",true);\n";
             fns += "candT=t;return t>uintBitsToFloat(curRay[7])&&t<lim?1u:0u;}\n";
         }
         // programs are generated first so that they precede their callers
+        auto intersect = [&](int k, const string& accept) {
+            auto& h = in.kinds[k];
+            ProgramRef ah = at(h.anyHit, rt);
+            string rep = "report" + id + "_k" + itos(k);
+            string f = "uint " + rep + "(uint mat){\ncurT=candT;ahr=0u;\n";
+            if (ah) {
+                f += program(ah, 0, true, "h") + "();\n";
+            }
+            f += "if(ahr==1u){return 0u;}\nsaveAttrs();" + accept + "if(ahr==2u){stopRay=true;}\nreturn 1u;}\n";
+            fns += f;
+            if (!h.isect) {
+                return string();
+            }
+            string s = "stopRay=false;" + program(h.isect, 0, true, "i" + id + "_k" + itos(k), rep, rq) + "(prim);";
+            return s + "if(stopRay){rayQueryTerminateEXT(" + rq + ");break;}";
+        };
         string tri = perKind(true, [&](int k) {
             auto& h = in.kinds[k];
             ProgramRef ah = at(h.anyHit, rt);
             string s;
+            if (h.isect) {
+                return intersect(k, "rayQueryConfirmIntersectionEXT(" + rq + ");");
+            }
             if (!ah) {
                 return string("rayQueryConfirmIntersectionEXT(" + rq + ");");
             }
@@ -1818,27 +1838,16 @@ struct Linker {
             return s;
         });
         string box = perKind(false, [&](int k) {
-            auto& h = in.kinds[k];
-            ProgramRef ah = at(h.anyHit, rt);
-            string rep = "report" + id + "_k" + itos(k);
-            string f = "uint " + rep + "(uint mat){\ncurT=candT;ahr=0u;\n";
-            if (ah) {
-                f += program(ah, 0, true, "h") + "();\n";
-            }
-            f += "if(ahr==1u){return 0u;}\nsaveAttrs();rayQueryGenerateIntersectionEXT(" + rq + ",candT);if(ahr==2u){stopRay=true;}\nreturn 1u;}\n";
-            fns += f;
-            if (!h.isect) {
-                return string();
-            }
-            string s = "stopRay=false;" + program(h.isect, 0, true, "i" + id + "_k" + itos(k), rep, rq) + "(prim);";
-            return s + "if(stopRay){rayQueryTerminateEXT(" + rq + ");break;}";
+            return intersect(k, "rayQueryGenerateIntersectionEXT(" + rq + ",candT);");
         });
         string chTri = perKind(true, [&](int k) {
             auto& h = in.kinds[k];
             ProgramRef ch = at(h.closestHit, rt);
             string s;
             if (ch) {
-                if (h.attrib) {
+                if (h.isect) {
+                    s += "loadAttrs();";
+                } else if (h.attrib) {
                     s += program(h.attrib, 0, true, "a") + "(prim);";
                 }
                 s += program(ch, depth + 1, true, "c") + "();";

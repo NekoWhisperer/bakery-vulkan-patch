@@ -15,6 +15,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 MTIME = 1767000000
 FILES = {
     "Assets/Editor/x64/Bakery/optix.6.0.0.dll": "Assets/Editor/x64/Bakery/optix.6.0.0.dll",
+    "Assets/Editor/x64/Bakery/optix.1.dll": "Assets/Editor/x64/Bakery/optix.1.dll",
     "Assets/BakeryVulkan/README.md": "README.md",
     "Assets/BakeryVulkan/LICENSE-glslang.txt": "licenses/glslang.txt",
     "Assets/BakeryVulkan/LICENSE-Vulkan-Headers.txt": "licenses/Vulkan-Headers-Apache-2.0.txt",
@@ -22,6 +23,8 @@ FILES = {
     "Assets/BakeryVulkan/LICENSE-GCC-runtime.txt": "licenses/gcc-runtime.txt",
     "Assets/BakeryVulkan/LICENSE-MinGW-w64.txt": "licenses/mingw-w64-runtime.txt",
 }
+# files of Bakery that this package replaces keep Bakery's IDs
+BAKERY_IDS = {"Assets/Editor/x64/Bakery/optix.1.dll": "c02dbbbfa50b4d24bb80c38630c51d64"}
 TEXT_META = """fileFormatVersion: 2
 guid: %s
 TextScriptImporter:
@@ -54,9 +57,14 @@ def main():
     paths = {n.split("/")[0]: d.split(b"\n")[0].decode() for n, d in members if n.endswith("/pathname")}
     for path in FILES:
         if path not in paths.values():
-            guid = hashlib.md5(path.encode()).hexdigest()
+            guid = BAKERY_IDS.get(path) or hashlib.md5(path.encode()).hexdigest()
+            meta = (TEXT_META % guid).encode()
+            if path.endswith(".dll"):
+                # the same import settings as for the DLL that is in the package already
+                model = [n for n, p in paths.items() if p.endswith(".dll")][0]
+                meta = dict(members)[model + "/asset.meta"].replace(model.encode(), guid.encode())
             paths[guid] = path
-            members += [(guid, None), (guid + "/asset", b""), (guid + "/asset.meta", (TEXT_META % guid).encode()),
+            members += [(guid, None), (guid + "/asset", b""), (guid + "/asset.meta", meta),
                         (guid + "/pathname", path.encode() + b"\n00")]
     out = b""
     for name, data in members:
