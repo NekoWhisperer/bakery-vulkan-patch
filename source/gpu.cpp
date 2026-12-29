@@ -446,7 +446,9 @@ void Gpu::allocateMemory(const VkMemoryAllocateInfo& info, VkDeviceMemory& mem) 
                  (unsigned long long)(info.allocationSize >> 20), (int)r, (unsigned long long)(used >> 20), (unsigned long long)(availableMemory() >> 20), (unsigned long long)(maxAllocation >> 20));
         throw GpuError(b, r);
     }
-    used += info.allocationSize;
+    if (memProps.memoryTypes[info.memoryTypeIndex].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) {
+        used += info.allocationSize;
+    }
     mem = m;
 }
 
@@ -459,6 +461,7 @@ Allocation Gpu::alloc(const VkMemoryRequirements& r, uint32_t type, bool image) 
     ai.memoryTypeIndex = type;
     Allocation a;
     a.size = r.size;
+    a.video = memProps.memoryTypes[type].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
     bool mappable = memProps.memoryTypes[type].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
     if (r.size > kBlock / 4 || mappable) {
         ai.allocationSize = r.size;
@@ -510,7 +513,7 @@ void Gpu::release(Allocation& a) {
     }
     if (!a.block) {
         vkFreeMemory(dev, a.mem, nullptr);
-        used -= a.size;
+        used -= a.video ? a.size : 0;
     } else {
         auto& f = a.block->freeRanges;
         std::map<VkDeviceSize, VkDeviceSize>::iterator it;
@@ -699,6 +702,15 @@ void Gpu::download(const GpuBuffer& src, void* dst, VkDeviceSize size, VkDeviceS
         vkCmdCopyBuffer(begin(), src.buf, downBuf.buf, 1, &c);
         submit();
         memcpy((char*)dst + o, downBuf.mapped, c.size);
+    }
+}
+
+void Gpu::copy(const GpuBuffer& src, const GpuBuffer& dst, VkDeviceSize size) {
+    const VkDeviceSize kPiece = 64 << 20;       // a few ms, so that other programs get their turn
+    for (VkDeviceSize o = 0; o < size; o += kPiece) {
+        VkBufferCopy c{o, o, std::min(kPiece, size - o)};
+        vkCmdCopyBuffer(begin(), src.buf, dst.buf, 1, &c);
+        submit();
     }
 }
 

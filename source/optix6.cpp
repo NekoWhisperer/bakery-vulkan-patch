@@ -13,7 +13,7 @@
 #include <set>
 #include <sstream>
 
-static const char* kVersion = "0.4.0";
+static const char* kVersion = "0.5.0";
 typedef size_t RTsize;
 enum RTresult {
     RT_SUCCESS = 0, RT_ERROR_INVALID_CONTEXT = 0x500, RT_ERROR_INVALID_VALUE = 0x501, RT_ERROR_MEMORY_ALLOCATION_FAILED = 0x502,
@@ -48,7 +48,8 @@ struct Buffer : Obj {
     size_t w = 0, h = 1, d = 1;
     uint32_t dims = 1, levels = 1;
     int id = 0;
-    std::vector<uint8_t> host;
+    std::vector<uint8_t> host;      // the CPU's copy, unless it is in "direct"
+    GpuBuffer direct;               // for large buffers: system memory that the GPU can copy from and to by itself
     bool hostValid = false;         // host copy matches the contents
     bool gpuValid = false;          // GPU copy matches the contents
     int mapCount = 0;
@@ -98,6 +99,10 @@ struct Buffer : Obj {
 
     size_t bytes() const {
         return levelOffset(levels);
+    }
+
+    uint8_t* data() {
+        return direct.mapped ? (uint8_t*)direct.mapped : host.data();
     }
 };
 
@@ -176,13 +181,18 @@ struct Blas {
     AccelStruct as;
 };
 
+struct BlasList {
+    std::vector<Blas> parts;
+    std::vector<GpuBuffer> pools;   // memory shared by the parts of a large mesh
+};
+
 struct Scene {
     struct Part {
         uint32_t instance, first;   // index into instances, index of the first primitive
     };
     std::vector<Part> parts;        // one per instance in the top level structure
     std::vector<Instance*> instances;
-    std::map<GeometryBase*, std::vector<Blas>> blas;
+    std::map<GeometryBase*, BlasList> blas;
     std::map<GeometryBase*, std::pair<uint64_t, uint64_t>> blasVersion;
     AccelStruct tlas;
     bool valid = false;
@@ -209,13 +219,15 @@ struct Ctx : Obj {
     VkDescriptorSet set = VK_NULL_HANDLE;
     uint32_t descTex = 0;
     uint64_t launches = 0;
-    uint32_t partSize = 500000;    // triangles in one ray tracing structure
+    uint32_t partSize = 500000;     // triangles in one ray tracing structure
+    size_t directSize = 1 << 20;    // buffers from this size on are mapped in memory that the GPU can access
 
     explicit Ctx(const GpuDeviceInfo& d) : Obj(T_CONTEXT, nullptr), priority(bakeryPriority()), gpu(d, priority.low) {
         ctx = this;
         char b[16];
         if (GetEnvironmentVariableA("BAKERYVK_PART", b, sizeof(b)) - 1u < sizeof(b) - 1) {      // for tests
             partSize = std::max(1, atoi(b));
+            directSize = 1;
         }
         sink = gpu.createBuffer(4096, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, Gpu::Local);
         try {
@@ -257,11 +269,15 @@ struct Ctx : Obj {
         a = AccelStruct();
     }
 
-    void freeBlas(std::vector<Blas>& list) {
-        for (Blas& b : list) {
+    void freeBlas(BlasList& list) {
+        for (Blas& b : list.parts) {
             freeAs(b.as);
         }
-        list.clear();
+        list.parts.clear();
+        for (GpuBuffer& b : list.pools) {
+            gpu.destroy(b);
+        }
+        list.pools.clear();
     }
 
     void freeDescriptors() {
@@ -299,6 +315,7 @@ struct Ctx : Obj {
                 freeGpu((Sampler*)o.get());
             } else if (o->type == T_BUFFER) {
                 gpu.destroy(((Buffer*)o.get())->gpu);
+                freeHost((Buffer*)o.get());
             }
         }
         gpu.destroy(sink);
@@ -308,6 +325,12 @@ struct Ctx : Obj {
     }
 
     // ---- buffers
+    void freeHost(Buffer* b) {
+        gpu.destroy(b->direct);
+        std::vector<uint8_t>().swap(b->host);
+        b->hostValid = false;
+    }
+
     void ensureGpu(Buffer* b) {
         size_t n = b->bytes();
         if (!b->gpu.buf || b->gpu.size < n) {
@@ -328,11 +351,16 @@ struct Ctx : Obj {
             b->gpuValid = true;
             return;
         }
-        gpu.upload(b->gpu, b->host.data(), n);
+        double t0 = nowMs();
+        if (b->direct.mapped) {
+            gpu.copy(b->direct, b->gpu, n);
+        } else {
+            gpu.upload(b->gpu, b->host.data(), n);
+        }
+        uploadMs += nowMs() - t0;
         if (b->mapCount == 0) {
             b->gpuValid = true;
-            std::vector<uint8_t>().swap(b->host);       // the GPU copy is authoritative from here on
-            b->hostValid = false;
+            freeHost(b);            // the GPU copy is authoritative from here on
         }
     }
 
@@ -340,9 +368,23 @@ struct Ctx : Obj {
         if (b->hostValid) {
             return;
         }
-        b->host.resize(b->bytes());
+        size_t n = b->bytes();
+        if (n >= directSize && !b->direct.mapped) {
+            try {
+                b->direct = gpu.createBuffer(n, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, Gpu::Readback);
+            } catch (GpuError&) {
+                // ordinary memory works too, with one more copy
+            }
+        }
+        if (!b->direct.mapped) {
+            b->host.resize(n);
+        }
         if (b->gpuValid) {
-            gpu.download(b->gpu, b->host.data(), b->host.size());
+            if (b->direct.mapped) {
+                gpu.copy(b->gpu, b->direct, n);
+            } else {
+                gpu.download(b->gpu, b->host.data(), n);
+            }
         }
         b->hostValid = true;
     }
@@ -646,7 +688,7 @@ struct Ctx : Obj {
         return p;
     }
 
-    double shaderMs = 0, sceneMs = 0, startMs = nowMs();       // for the summary in the log
+    double shaderMs = 0, sceneMs = 0, uploadMs = 0, startMs = nowMs();       // for the summary in the log
 
     Pipeline* getPipeline(const LinkInput& in) {
         // ProgramInfo objects are unique per (file, entry) and live as long as the context
@@ -746,11 +788,15 @@ struct Ctx : Obj {
     }
 
     // ---- acceleration structures
-    AccelStruct createAs(VkAccelerationStructureTypeKHR type, VkDeviceSize size) {
+    // pool: memory that belongs to someone else, or nothing for memory of its own
+    AccelStruct createAs(VkAccelerationStructureTypeKHR type, VkDeviceSize size, const GpuBuffer* pool = nullptr, VkDeviceSize offset = 0) {
         AccelStruct a;
-        a.buf = gpu.createBuffer(size, VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR, Gpu::Local);
+        if (!pool) {
+            a.buf = gpu.createBuffer(size, VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR, Gpu::Local);
+        }
         VkAccelerationStructureCreateInfoKHR ci{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR};
-        ci.buffer = a.buf.buf;
+        ci.buffer = pool ? pool->buf : a.buf.buf;
+        ci.offset = offset;
         ci.size = size;
         ci.type = type;
         try {
@@ -765,62 +811,113 @@ struct Ctx : Obj {
         return a;
     }
 
-    // offset: where the first primitive starts, in bytes
-    AccelStruct buildAs(VkAccelerationStructureTypeKHR type, const VkAccelerationStructureGeometryKHR& g, uint32_t count, uint32_t offset = 0, bool compact = false) {
+    AccelStruct buildAs(VkAccelerationStructureTypeKHR type, const VkAccelerationStructureGeometryKHR& g, uint32_t count) {
         VkAccelerationStructureBuildGeometryInfoKHR bi{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR};
         bi.type = type;
-        bi.flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR | (compact ? VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_COMPACTION_BIT_KHR : 0);
+        bi.flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR;
         bi.mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
         bi.geometryCount = 1;
         bi.pGeometries = &g;
         VkAccelerationStructureBuildSizesInfoKHR sz{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR};
         vkGetAccelerationStructureBuildSizesKHR(gpu.dev, VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR, &bi, &count, &sz);
-        AccelStruct a, small;
-        VkQueryPool query = VK_NULL_HANDLE;
+        AccelStruct a = createAs(type, sz.accelerationStructureSize);
         try {
-            a = createAs(type, sz.accelerationStructureSize);
-            {
-                ScopedBuffer scratch(gpu, sz.buildScratchSize + gpu.scratchAlign, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, Gpu::Local);
-                bi.dstAccelerationStructure = a.as;
-                bi.scratchData.deviceAddress = (scratch.b.addr + gpu.scratchAlign - 1) / gpu.scratchAlign * gpu.scratchAlign;
-                VkAccelerationStructureBuildRangeInfoKHR rg{count, offset, 0, 0};
-                const VkAccelerationStructureBuildRangeInfoKHR* prg = &rg;
-                vkCmdBuildAccelerationStructuresKHR(gpu.begin(), 1, &bi, &prg);
-                gpu.submit();
-            }
-            if (!compact) {
-                return a;
-            }
-            VkQueryPoolCreateInfo qi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
-            qi.queryType = VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR;
-            qi.queryCount = 1;
-            vkMake(vkCreateQueryPool, gpu.dev, qi, query, "vkCreateQueryPool");
-            VkCommandBuffer cmd = gpu.begin();
-            vkCmdResetQueryPool(cmd, query, 0, 1);
-            vkCmdWriteAccelerationStructuresPropertiesKHR(cmd, 1, &a.as, qi.queryType, query, 0);
+            ScopedBuffer scratch(gpu, sz.buildScratchSize + gpu.scratchAlign, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, Gpu::Local);
+            bi.dstAccelerationStructure = a.as;
+            bi.scratchData.deviceAddress = (scratch.b.addr + gpu.scratchAlign - 1) / gpu.scratchAlign * gpu.scratchAlign;
+            VkAccelerationStructureBuildRangeInfoKHR rg{count, 0, 0, 0};
+            const VkAccelerationStructureBuildRangeInfoKHR* prg = &rg;
+            vkCmdBuildAccelerationStructuresKHR(gpu.begin(), 1, &bi, &prg);
             gpu.submit();
-            VkDeviceSize size = 0;
-            vkCheck(vkGetQueryPoolResults(gpu.dev, query, 0, 1, sizeof(size), &size, sizeof(size), VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT), "vkGetQueryPoolResults");
-            vkDestroyQueryPool(gpu.dev, query, nullptr);
-            query = VK_NULL_HANDLE;
-            if (size && size < sz.accelerationStructureSize) {
-                small = createAs(type, size);
-                VkCopyAccelerationStructureInfoKHR ci{VK_STRUCTURE_TYPE_COPY_ACCELERATION_STRUCTURE_INFO_KHR};
-                ci.src = a.as;
-                ci.dst = small.as;
-                ci.mode = VK_COPY_ACCELERATION_STRUCTURE_MODE_COMPACT_KHR;
-                vkCmdCopyAccelerationStructureKHR(gpu.begin(), &ci);
-                gpu.submit();
-                freeAs(a);
-                a = small;
-            }
         } catch (...) {
-            vkDestroyQueryPool(gpu.dev, query, nullptr);
-            freeAs(small);
             freeAs(a);
             throw;
         }
         return a;
+    }
+
+    // Builds the parts of a large mesh one after the other in two reused work areas, and packs the results into a few
+    // shared blocks. Reserving memory for each part would take longer than building them.
+    struct PartBuilder {
+        Ctx& c;
+        AccelStruct work[2];
+        GpuBuffer scratch;
+        VkQueryPool query = VK_NULL_HANDLE;
+        explicit PartBuilder(Ctx& ctx) : c(ctx) {}
+        ~PartBuilder() {
+            vkDestroyQueryPool(c.gpu.dev, query, nullptr);
+            c.freeAs(work[0]);
+            c.freeAs(work[1]);
+            c.gpu.destroy(scratch);
+        }
+    };
+
+    template <class F> void buildParts(F geometry, uint32_t prims, uint32_t part, BlasList& out) {
+        const VkAccelerationStructureTypeKHR type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
+        const VkDeviceSize kAlign = 256, kPool = 512ull << 20;
+        PartBuilder w(*this);
+        uint32_t count = (uint32_t)(((uint64_t)prims + part - 1) / part), most = std::min(part, prims);
+        VkAccelerationStructureGeometryKHR g = geometry(0);
+        VkAccelerationStructureBuildGeometryInfoKHR bi{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR};
+        bi.type = type;
+        bi.flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR | VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_COMPACTION_BIT_KHR;
+        bi.mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
+        bi.geometryCount = 1;
+        bi.pGeometries = &g;
+        VkAccelerationStructureBuildSizesInfoKHR sz{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR};
+        vkGetAccelerationStructureBuildSizesKHR(gpu.dev, VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR, &bi, &most, &sz);
+        for (uint32_t i = 0; i < std::min(count, 2u); i++) {
+            w.work[i] = createAs(type, sz.accelerationStructureSize);
+        }
+        w.scratch = gpu.createBuffer(sz.buildScratchSize + gpu.scratchAlign, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, Gpu::Local);
+        bi.scratchData.deviceAddress = (w.scratch.addr + gpu.scratchAlign - 1) / gpu.scratchAlign * gpu.scratchAlign;
+        VkQueryPoolCreateInfo qi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+        qi.queryType = VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR;
+        qi.queryCount = 2;
+        vkMake(vkCreateQueryPool, gpu.dev, qi, w.query, "vkCreateQueryPool");
+        out.parts.reserve(count);
+        VkDeviceSize top = 0;
+        // each submission packs one part and builds the next
+        for (uint32_t i = 0; i <= count; i++) {
+            if (i > 0) {
+                VkDeviceSize size = 0;
+                vkCheck(vkGetQueryPoolResults(gpu.dev, w.query, (i - 1) % 2, 1, sizeof(size), &size, sizeof(size), VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT), "vkGetQueryPoolResults");
+                if (!size) {
+                    throw std::runtime_error("the driver gave no size for a ray tracing structure");
+                }
+                size = (size + kAlign - 1) / kAlign * kAlign;
+                if (out.pools.empty() || top + size > out.pools.back().size) {
+                    VkDeviceSize rest = size * (count - i + 1);
+                    out.pools.reserve(out.pools.size() + 1);
+                    out.pools.push_back(gpu.createBuffer(std::max(size, std::min(kPool, rest + rest / 50)), VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR, Gpu::Local));
+                    top = 0;
+                }
+                out.parts.push_back({(i - 1) * part, createAs(type, size, &out.pools.back(), top)});
+                top += size;
+            }
+            VkCommandBuffer cmd = gpu.begin();
+            if (i > 0) {
+                VkCopyAccelerationStructureInfoKHR ci{VK_STRUCTURE_TYPE_COPY_ACCELERATION_STRUCTURE_INFO_KHR};
+                ci.src = w.work[(i - 1) % 2].as;
+                ci.dst = out.parts.back().as.as;
+                ci.mode = VK_COPY_ACCELERATION_STRUCTURE_MODE_COMPACT_KHR;
+                vkCmdCopyAccelerationStructureKHR(cmd, &ci);
+            }
+            if (i < count) {
+                g = geometry(i * part);
+                bi.dstAccelerationStructure = w.work[i % 2].as;
+                VkAccelerationStructureBuildRangeInfoKHR rg{std::min(part, prims - i * part), 0, 0, 0};
+                const VkAccelerationStructureBuildRangeInfoKHR* prg = &rg;
+                vkCmdResetQueryPool(cmd, w.query, i % 2, 1);
+                vkCmdBuildAccelerationStructuresKHR(cmd, 1, &bi, &prg);
+                VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+                mb.srcAccessMask = VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
+                mb.dstAccessMask = VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR;
+                vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR, VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR, 0, 1, &mb, 0, nullptr, 0, nullptr);
+                vkCmdWriteAccelerationStructuresPropertiesKHR(cmd, 1, &w.work[i % 2].as, qi.queryType, w.query, i % 2);
+            }
+            gpu.submit();
+        }
     }
 
     static void collect(Obj* o, std::vector<Instance*>& out, bool& dirty) {
@@ -842,7 +939,7 @@ struct Ctx : Obj {
     }
 
     // Finished parts are in the list even if a later one fails.
-    void buildBlas(Instance* gi, std::vector<Blas>& out) {
+    void buildBlas(Instance* gi, BlasList& out) {
         GeometryBase* g = gi->geom;
         VkAccelerationStructureGeometryKHR ag{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR};
         // light filters multiply their colour in the any-hit program, so each triangle must be reported only once
@@ -875,21 +972,22 @@ struct Ctx : Obj {
             }
             uint32_t bytesPerTriangle = g->ib ? 12 : (uint32_t)stride * 3;
             uint32_t part = std::min<uint32_t>(partSize, UINT32_MAX / bytesPerTriangle);
-            bool compact = g->prims >= std::min(part, 262144u);
-            for (uint64_t first = 0; first == 0 || first < g->prims; first += part) {
-                uint32_t n = (uint32_t)std::min<uint64_t>(part, g->prims - first);
+            bool compact = g->prims && g->prims >= std::min(part, 262144u);
+            if (!compact) {
+                out.parts.reserve(1);
+                out.parts.push_back({0, buildAs(VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR, ag, g->prims)});
+                return;
+            }
+            buildParts([&](uint32_t first) {
                 VkAccelerationStructureGeometryKHR pg = ag;
-                (g->ib ? pg.geometry.triangles.indexData : pg.geometry.triangles.vertexData).deviceAddress += first * bytesPerTriangle;
-                out.reserve(out.size() + 1);
-                out.push_back({(uint32_t)first, buildAs(VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR, pg, n, 0, compact)});
+                (g->ib ? pg.geometry.triangles.indexData : pg.geometry.triangles.vertexData).deviceAddress += (uint64_t)first * bytesPerTriangle;
+                return pg;
+            }, g->prims, part, out);
+            uint64_t total = 0;
+            for (GpuBuffer& b : out.pools) {
+                total += b.size;
             }
-            if (compact) {
-                uint64_t total = 0;
-                for (Blas& b : out) {
-                    total += b.as.buf.size;
-                }
-                logf("mesh with %u triangles: %u part(s), %llu MB; %llu MB of GPU memory in use", g->prims, (unsigned)out.size(), (unsigned long long)(total >> 20), (unsigned long long)(gpu.used >> 20));
-            }
+            logf("mesh with %u triangles: %u part(s), %llu MB; %llu MB of GPU memory in use", g->prims, (unsigned)out.parts.size(), (unsigned long long)(total >> 20), (unsigned long long)(gpu.used >> 20));
             return;
         }
         if (!g->bbox) {
@@ -914,8 +1012,8 @@ struct Ctx : Obj {
         ag.geometry.aabbs.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_AABBS_DATA_KHR;
         ag.geometry.aabbs.data.deviceAddress = boxes.b.addr;
         ag.geometry.aabbs.stride = 24;
-        out.reserve(1);
-        out.push_back({0, buildAs(VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR, ag, g->prims)});
+        out.parts.reserve(1);
+        out.parts.push_back({0, buildAs(VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR, ag, g->prims)});
     }
 
     Scene& ensureScene(Group* root) {
@@ -945,7 +1043,7 @@ struct Ctx : Obj {
                 continue;
             }
             // every structure stays owned by the scene, so that nothing is lost if a build fails half-way
-            std::vector<Blas>& slot = s.blas[g];
+            BlasList& slot = s.blas[g];
             freeBlas(slot);
             s.blasVersion.erase(g);
             buildBlas(gi, slot);
@@ -963,7 +1061,7 @@ struct Ctx : Obj {
         s.parts.clear();
         std::vector<VkDeviceAddress> addr;
         for (size_t i = 0; i < list.size(); i++) {
-            for (Blas& b : s.blas[list[i]->geom]) {
+            for (Blas& b : s.blas[list[i]->geom].parts) {
                 s.parts.push_back({(uint32_t)i, b.first});
                 addr.push_back(b.as.addr);
             }
@@ -1309,23 +1407,29 @@ API rtContextCreate(Ctx** out) {
     CLEAR(out);
     NEED(out);
     return guard("rtContextCreate", nullptr, [&]() {
+        double t0 = nowMs();
         auto& d = Gpu::devices();
         if (d.empty() || !d[0].usable) {
             return failure(nullptr, "rtContextCreate", d.empty() ? "No Vulkan GPU was found. Update your graphics driver." : "GPU \"" + d[0].name + "\": " + d[0].why, RT_ERROR_NO_DEVICE);
         }
         *out = new Ctx(d[0]);
-        logf("BakeryVulkan %s on \"%s\" (%llu MB)", kVersion, d[0].name.c_str(), (unsigned long long)(d[0].memory >> 20));
+        logf("BakeryVulkan %s on \"%s\" (%llu MB), ready after %.2f s", kVersion, d[0].name.c_str(), (unsigned long long)(d[0].memory >> 20), (nowMs() - t0) / 1000);
         return RT_SUCCESS;
     });
 }
 API rtContextDestroy(Ctx* c) {
     NEED(c);
     TR("rtContextDestroy after %llu launches", (unsigned long long)c->launches);
-    if (c->launches) {
-        logf("%.1f s: %llu launches, %.1f s of GPU work in %llu submissions (longest %.0f ms, %s priority%s), including %.1f s for the scene; %.1f s preparing shaders", (::nowMs() - c->startMs) / 1000,
-             (unsigned long long)c->launches, c->gpu.gpuMs / 1000, (unsigned long long)c->gpu.submissions, c->gpu.longestMs, c->priority.name, c->gpu.lowPriority ? ", desktop first" : "", c->sceneMs / 1000, c->shaderMs / 1000);
+    bool used = c->launches;
+    if (used) {
+        logf("%.2f s: %llu launches, %.2f s of GPU work in %llu submissions (longest %.0f ms, %s priority%s), including the scene; %.2f s for the scene and %.2f s for copying buffers; %.2f s preparing shaders", (::nowMs() - c->startMs) / 1000,
+             (unsigned long long)c->launches, c->gpu.gpuMs / 1000, (unsigned long long)c->gpu.submissions, c->gpu.longestMs, c->priority.name, c->gpu.lowPriority ? ", desktop first" : "", c->sceneMs / 1000, c->uploadMs / 1000, c->shaderMs / 1000);
     }
+    double t0 = nowMs();
     delete c;
+    if (used) {
+        logf("closed after %.2f s", (nowMs() - t0) / 1000);
+    }
     return RT_SUCCESS;
 }
 extern "C" __declspec(dllexport) void __cdecl rtContextGetErrorString(Ctx* c, RTresult code, const char** s) {
@@ -1588,8 +1692,8 @@ static void resized(Buffer* b) {
     if (b->gpu.buf) {
         b->ctx->gpu.destroy(b->gpu);
     }
-    std::vector<uint8_t>().swap(b->host);
-    b->hostValid = b->gpuValid = false;
+    b->ctx->freeHost(b);
+    b->gpuValid = false;
     b->touch();
 }
 API rtBufferSetFormat(Buffer* b, unsigned f) {
@@ -1638,7 +1742,7 @@ API rtBufferMapEx(Buffer* b, unsigned flags, unsigned level, void*, void** out) 
         b->ctx->toHost(b);
         b->mapCount++;
         b->mapWrites |= flags != 1;
-        *out = b->host.data() + b->levelOffset(level);
+        *out = b->data() + b->levelOffset(level);
         return RT_SUCCESS;
     });
 }
@@ -1689,6 +1793,7 @@ API rtBufferDestroy(Buffer* b) {
     NEED(b);
     Ctx* c = b->ctx;
     c->gpu.destroy(b->gpu);
+    c->freeHost(b);
     if (b->id) {
         c->buffers[b->id] = nullptr;
     }

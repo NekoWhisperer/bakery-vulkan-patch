@@ -11,7 +11,7 @@ Requirements: 64-bit Windows, a current graphics driver, and a GPU with hardware
 
 1. Import Bakery first, if it is not in the project yet.
 2. In Unity, choose **Assets > Import Package > Custom Package** and select
-   `BakeryVulkan-AMD-v0.4.0.unitypackage`. Keep every item ticked and click **Import**.
+   `BakeryVulkan-AMD-v0.5.0.unitypackage`. Keep every item ticked and click **Import**.
    This overwrites Bakery's `optix.6.0.0.dll`. Your backup is the Bakery package itself.
    (By hand instead: with Unity closed, copy the DLL from the zip into
    `Assets/Editor/x64/Bakery/`, and leave the `.meta` file as it is.)
@@ -65,11 +65,20 @@ make the bake much slower. The setting applies from the next time you click Rend
 
 ## Going back to an earlier version
 
-Close Unity and open it again, then import `BakeryVulkan-AMD-v0.3.0.unitypackage` (or `-v0.2.0`, `-v0.1.0`). It puts the
-earlier DLL back in the same place. The log file shows which version ran: "BakeryVulkan 0.4.0", "BakeryVulkan 0.3.0",
-"BakeryVulkan 0.2.0" or "BakeryVulkan 0.1.0".
+Close Unity and open it again, then import `BakeryVulkan-AMD-v0.4.0.unitypackage` (or `-v0.3.0`, `-v0.2.0`, `-v0.1.0`). It puts the
+earlier DLL back in the same place. The log file shows which version ran: "BakeryVulkan 0.5.0", "BakeryVulkan 0.4.0"
+and so on.
 
-In the git repository, the tags `v0.1.0` to `v0.4.0` are these versions.
+In the git repository, the tags `v0.1.0` to `v0.5.0` are these versions.
+
+## What changed in version 0.5.0
+
+- Bakery starts its lightmapper again for every step, and each start prepares the whole scene again. That
+  preparation now reserves a few large blocks of video memory instead of three for each part of a mesh, and the GPU
+  copies large meshes straight from the memory that Bakery fills. This cuts time in which the GPU waits.
+- The log shows the time for starting Vulkan, for the scene, for copying buffers, and for closing.
+
+The GPU still waits while Bakery starts a step, reads and writes its files, and denoises on the CPU.
 
 ## What changed in version 0.4.0
 
@@ -108,11 +117,12 @@ Import Bakery's own package again with only `optix.6.0.0.dll` ticked, then delet
 Bakery's own unmodified lightmapper was run with this library on a software Vulkan device, because
 no AMD card was available. An earlier version was confirmed working by its first user on an RX 6700 XT.
 That user
-reports that version 0.3.0 stopped the stutter there. Version 0.4.0 has not run on a real AMD GPU yet, so the difference
-between the priority settings is not measured.
+reports that version 0.3.0 stopped the stutter there, and version 0.4.0 ran there without errors. Version 0.5.0 has not run on a
+real AMD GPU yet, so the time it saves is not measured.
 
-- Version 0.4.0 gives byte-identical files to the earlier versions in 23 test passes (33 files). Version 0.3.0 also
-  passed with every allocation of the DLL guarded against overruns and use after free.
+- Version 0.5.0 gives byte-identical files to the earlier versions in 23 test passes (33 files), also when the memory that
+  Bakery fills starts with garbage. It also passed with every allocation of the DLL guarded against
+  overruns and use after free.
 - `tests/native` runs the DLL's code under AddressSanitizer, and makes Vulkan calls and allocations fail one at a time.
 - A terrain of 24.5 million triangles bakes with a simulated limit of 2 GB for one block. Version 0.2.0 fails there.
 

@@ -56,6 +56,7 @@ struct Allocation {
     VkDeviceMemory mem = VK_NULL_HANDLE;
     VkDeviceSize offset = 0, size = 0;
     MemBlock* block = nullptr;                          // null for dedicated memory
+    bool video = false;             // counts as video memory
 };
 
 struct GpuBuffer {
@@ -110,7 +111,7 @@ struct Gpu {
     bool loaded = false;                                // the device functions are usable
     uint32_t maxImage2D = 0, maxImageCube = 0;
     uint64_t maxAllocation = 0;                         // largest single allocation, 2 GB with AMD's own driver
-    uint64_t used = 0;                                  // bytes allocated at the moment
+    uint64_t used = 0;                                  // bytes of video memory allocated at the moment
     uint64_t pcacheKey = 0;
     std::map<uint32_t, std::vector<std::unique_ptr<MemBlock>>> blocks;  // key: memory type * 2 + isImage
     GpuBuffer upBuf, downBuf;
@@ -143,6 +144,7 @@ struct Gpu {
     void update(const GpuBuffer& dst, const std::vector<uint32_t>& data);     // takes effect with the next submission
     void upload(const GpuBuffer& dst, const void* src, VkDeviceSize size, VkDeviceSize offset = 0);
     void download(const GpuBuffer& src, void* dst, VkDeviceSize size, VkDeviceSize offset = 0);
+    void copy(const GpuBuffer& src, const GpuBuffer& dst, VkDeviceSize size);
     uint64_t availableMemory();
     void savePipelineCache();
 };
