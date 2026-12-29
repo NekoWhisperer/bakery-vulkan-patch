@@ -1,0 +1,107 @@
+// Minimal Vulkan layer for the OptiX replacement
+#pragma once
+#define VK_NO_PROTOTYPES
+#include <vulkan/vulkan.h>
+#include <cstdint>
+#include <map>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+#define VK_FUNCS(X) \
+    X(vkGetDeviceQueue) X(vkCreateCommandPool) X(vkAllocateCommandBuffers) X(vkBeginCommandBuffer) X(vkEndCommandBuffer) \
+    X(vkResetCommandBuffer) X(vkQueueSubmit) X(vkCreateFence) X(vkWaitForFences) X(vkResetFences) X(vkCreateBuffer) X(vkDestroyBuffer) \
+    X(vkGetBufferMemoryRequirements) X(vkAllocateMemory) X(vkFreeMemory) X(vkBindBufferMemory) X(vkMapMemory) X(vkGetBufferDeviceAddress) \
+    X(vkCmdCopyBuffer) X(vkCmdFillBuffer) X(vkCmdPipelineBarrier) X(vkCreateImage) X(vkDestroyImage) X(vkGetImageMemoryRequirements) X(vkBindImageMemory) \
+    X(vkCreateImageView) X(vkDestroyImageView) X(vkCreateSampler) X(vkDestroySampler) X(vkCmdCopyBufferToImage) \
+    X(vkCreateDescriptorSetLayout) X(vkDestroyDescriptorSetLayout) X(vkCreatePipelineLayout) X(vkDestroyPipelineLayout) X(vkCreateDescriptorPool) \
+    X(vkDestroyDescriptorPool) X(vkAllocateDescriptorSets) X(vkUpdateDescriptorSets) X(vkCreateShaderModule) X(vkDestroyShaderModule) \
+    X(vkCreateComputePipelines) X(vkDestroyPipeline) X(vkCmdBindPipeline) X(vkCmdBindDescriptorSets) X(vkCmdPushConstants) X(vkCmdDispatch) \
+    X(vkCreatePipelineCache) X(vkGetPipelineCacheData) X(vkDestroyPipelineCache) X(vkDeviceWaitIdle) X(vkDestroyDevice) X(vkDestroyCommandPool) \
+    X(vkDestroyFence) X(vkInvalidateMappedMemoryRanges) X(vkFlushMappedMemoryRanges) \
+    X(vkCreateAccelerationStructureKHR) X(vkDestroyAccelerationStructureKHR) X(vkGetAccelerationStructureBuildSizesKHR) \
+    X(vkCmdBuildAccelerationStructuresKHR) X(vkGetAccelerationStructureDeviceAddressKHR)
+
+#define VK_INST_FUNCS(X) \
+    X(vkEnumeratePhysicalDevices) X(vkGetPhysicalDeviceProperties) X(vkGetPhysicalDeviceProperties2) X(vkGetPhysicalDeviceFeatures2) \
+    X(vkGetPhysicalDeviceMemoryProperties) X(vkGetPhysicalDeviceMemoryProperties2) X(vkGetPhysicalDeviceQueueFamilyProperties) X(vkCreateDevice) X(vkGetDeviceProcAddr) \
+    X(vkEnumerateDeviceExtensionProperties) X(vkGetPhysicalDeviceFormatProperties)
+
+#define X(n) extern PFN_##n n;
+VK_FUNCS(X)
+VK_INST_FUNCS(X)
+#undef X
+
+struct GpuError : std::runtime_error {
+    VkResult code;
+    GpuError(const std::string& s, VkResult c) : std::runtime_error(s), code(c) {}
+};
+
+void logf(const char* fmt, ...);
+std::string cacheDir();
+
+struct MemBlock {
+    VkDeviceMemory mem = VK_NULL_HANDLE;
+    VkDeviceSize size = 0;
+    std::map<VkDeviceSize, VkDeviceSize> freeRanges;    // offset -> size
+};
+
+struct Allocation {
+    VkDeviceMemory mem = VK_NULL_HANDLE;
+    VkDeviceSize offset = 0, size = 0;
+    MemBlock* block = nullptr;                          // null for dedicated memory
+};
+
+struct GpuBuffer {
+    VkBuffer buf = VK_NULL_HANDLE;
+    Allocation mem;
+    VkDeviceSize size = 0;
+    VkDeviceAddress addr = 0;
+    void* mapped = nullptr;
+};
+
+struct GpuDeviceInfo {
+    VkPhysicalDevice phys = VK_NULL_HANDLE;
+    std::string name;
+    uint32_t vendor = 0;
+    VkPhysicalDeviceType type = VK_PHYSICAL_DEVICE_TYPE_OTHER;
+    uint64_t memory = 0;
+    bool usable = false;
+    std::string why;                                    // reason if not usable
+};
+
+struct Gpu {
+    GpuDeviceInfo info;
+    VkDevice dev = VK_NULL_HANDLE;
+    VkQueue queue = VK_NULL_HANDLE;
+    VkCommandPool pool = VK_NULL_HANDLE;
+    VkCommandBuffer cmd = VK_NULL_HANDLE;
+    VkFence fence = VK_NULL_HANDLE;
+    VkPipelineCache pcache = VK_NULL_HANDLE;
+    VkPhysicalDeviceMemoryProperties memProps{};
+    uint32_t scratchAlign = 256;
+    bool floatControls = false;
+    bool memoryBudget = false;
+    bool pcacheDirty = false;
+    std::map<uint32_t, std::vector<std::unique_ptr<MemBlock>>> blocks;  // key: memory type * 2 + isImage
+    GpuBuffer upBuf, downBuf;
+
+    static std::vector<GpuDeviceInfo>& devices();       // enumerates once
+    explicit Gpu(const GpuDeviceInfo& d);
+    ~Gpu();
+    uint32_t memType(uint32_t bits, VkMemoryPropertyFlags want, VkMemoryPropertyFlags prefer);
+    Allocation alloc(const VkMemoryRequirements& r, uint32_t type, bool image);
+    void release(Allocation& a);
+    enum Kind { Local, Upload, Readback };
+    GpuBuffer createBuffer(VkDeviceSize size, VkBufferUsageFlags usage, Kind kind);
+    void destroy(GpuBuffer& b);
+    VkCommandBuffer begin();
+    void submit();                                      // submits and waits
+    void upload(const GpuBuffer& dst, const void* src, VkDeviceSize size, VkDeviceSize offset = 0);
+    void download(const GpuBuffer& src, void* dst, VkDeviceSize size, VkDeviceSize offset = 0);
+    uint64_t availableMemory();
+    void savePipelineCache();
+};
+
+void vkCheck(VkResult r, const char* what);

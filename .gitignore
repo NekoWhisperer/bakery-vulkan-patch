@@ -1,0 +1,4 @@
+*.o
+/source/optix.6.0.0.dll
+*.unitypackage
+*.zip

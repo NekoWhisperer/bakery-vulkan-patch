@@ -1,0 +1,483 @@
+#include "gpu.hpp"
+#include <windows.h>
+#include <algorithm>
+#include <cstdarg>
+#include <cstdio>
+#include <cstring>
+
+#define X(n) PFN_##n n;
+VK_FUNCS(X)
+VK_INST_FUNCS(X)
+#undef X
+static PFN_vkGetInstanceProcAddr vkGetInstanceProcAddrP;
+static VkInstance gInstance;
+
+std::string cacheDir() {
+    static std::string dir;
+    if (dir.empty()) {
+        char b[MAX_PATH] = {};
+        DWORD n = GetEnvironmentVariableA("BAKERYVK_CACHE", b, MAX_PATH);
+        if (n && n < MAX_PATH) {
+            dir = b;
+        } else {
+            n = GetEnvironmentVariableA("LOCALAPPDATA", b, MAX_PATH);
+            dir = n && n < MAX_PATH ? std::string(b) + "\\BakeryVulkan" : ".";
+        }
+        CreateDirectoryA(dir.c_str(), nullptr);
+    }
+    return dir;
+}
+
+void logf(const char* fmt, ...) {
+    static HANDLE h = INVALID_HANDLE_VALUE;
+    if (h == INVALID_HANDLE_VALUE) {
+        std::string p = cacheDir() + "\\log.txt";
+        WIN32_FILE_ATTRIBUTE_DATA fa;
+        if (GetFileAttributesExA(p.c_str(), GetFileExInfoStandard, &fa) && fa.nFileSizeLow > 4000000) {
+            MoveFileExA(p.c_str(), (cacheDir() + "\\log.old.txt").c_str(), MOVEFILE_REPLACE_EXISTING);
+        }
+        h = CreateFileA(p.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_ALWAYS, 0, nullptr);
+    }
+    char b[4096];
+    int n = snprintf(b, 32, "[%lu] ", (unsigned long)GetCurrentProcessId());
+    va_list va;
+    va_start(va, fmt);
+    int m = vsnprintf(b + n, sizeof(b) - n - 2, fmt, va);
+    va_end(va);
+    n = std::min<int>(n + std::max(m, 0), (int)sizeof(b) - 2);
+    b[n++] = '\n';
+    DWORD w;
+    WriteFile(h, b, n, &w, nullptr);
+}
+
+void vkCheck(VkResult r, const char* what) {
+    if (r != VK_SUCCESS) {
+        char b[256];
+        snprintf(b, sizeof(b), "%s failed (Vulkan error %d%s)", what, (int)r,
+                 r == VK_ERROR_DEVICE_LOST ? ", the GPU driver reset" : r == VK_ERROR_OUT_OF_DEVICE_MEMORY ? ", out of video memory" : "");
+        throw GpuError(b, r);
+    }
+}
+
+struct FeatureChain {
+    VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+    VkPhysicalDeviceVulkan11Features v11{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES};
+    VkPhysicalDeviceVulkan12Features v12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
+    VkPhysicalDeviceAccelerationStructureFeaturesKHR as{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR};
+    VkPhysicalDeviceRayQueryFeaturesKHR rq{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR};
+    FeatureChain() {
+        f2.pNext = &v11;
+        v11.pNext = &v12;
+        v12.pNext = &as;
+        as.pNext = &rq;
+    }
+};
+
+#define NEEDED(X) \
+    X(f2.features.shaderInt64) X(f2.features.shaderInt16) X(v11.storageBuffer16BitAccess) X(v12.storageBuffer8BitAccess) X(v12.bufferDeviceAddress) \
+    X(v12.scalarBlockLayout) X(v12.runtimeDescriptorArray) X(v12.descriptorBindingPartiallyBound) \
+    X(v12.shaderSampledImageArrayNonUniformIndexing) X(as.accelerationStructure) X(rq.rayQuery)
+
+std::vector<GpuDeviceInfo>& Gpu::devices() {
+    static std::vector<GpuDeviceInfo> list;
+    static bool done = false;
+    if (done) {
+        return list;
+    }
+    done = true;
+    HMODULE lib = LoadLibraryA("vulkan-1.dll");
+    if (!lib) {
+        logf("vulkan-1.dll not found: the graphics driver has no Vulkan support installed");
+        return list;
+    }
+    vkGetInstanceProcAddrP = (PFN_vkGetInstanceProcAddr)(void*)GetProcAddress(lib, "vkGetInstanceProcAddr");
+    auto create = (PFN_vkCreateInstance)vkGetInstanceProcAddrP(nullptr, "vkCreateInstance");
+    VkApplicationInfo ai{VK_STRUCTURE_TYPE_APPLICATION_INFO};
+    ai.pApplicationName = "BakeryVulkan";
+    ai.apiVersion = VK_API_VERSION_1_2;
+    VkInstanceCreateInfo ci{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
+    ci.pApplicationInfo = &ai;
+    VkResult r = create(&ci, nullptr, &gInstance);
+    if (r != VK_SUCCESS) {
+        logf("vkCreateInstance failed: %d", (int)r);
+        return list;
+    }
+#define X(n) n = (PFN_##n)vkGetInstanceProcAddrP(gInstance, #n);
+    VK_INST_FUNCS(X)
+#undef X
+    uint32_t n = 0;
+    vkEnumeratePhysicalDevices(gInstance, &n, nullptr);
+    std::vector<VkPhysicalDevice> pd(n);
+    vkEnumeratePhysicalDevices(gInstance, &n, pd.data());
+    for (VkPhysicalDevice p : pd) {
+        GpuDeviceInfo d;
+        d.phys = p;
+        VkPhysicalDeviceProperties pr;
+        vkGetPhysicalDeviceProperties(p, &pr);
+        d.name = pr.deviceName;
+        d.vendor = pr.vendorID;
+        d.type = pr.deviceType;
+        VkPhysicalDeviceMemoryProperties mp;
+        vkGetPhysicalDeviceMemoryProperties(p, &mp);
+        for (uint32_t i = 0; i < mp.memoryHeapCount; i++) {
+            if (mp.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) {
+                d.memory = std::max<uint64_t>(d.memory, mp.memoryHeaps[i].size);
+            }
+        }
+        uint32_t en = 0;
+        vkEnumerateDeviceExtensionProperties(p, nullptr, &en, nullptr);
+        std::vector<VkExtensionProperties> ex(en);
+        vkEnumerateDeviceExtensionProperties(p, nullptr, &en, ex.data());
+        auto has = [&](const char* e) {
+            return std::any_of(ex.begin(), ex.end(), [&](const VkExtensionProperties& x) { return !strcmp(x.extensionName, e); });
+        };
+        if (pr.apiVersion < VK_API_VERSION_1_2) {
+            d.why = "driver only supports an old Vulkan version";
+        } else if (!has("VK_KHR_ray_query") || !has("VK_KHR_acceleration_structure")) {
+            d.why = "no hardware ray tracing (needs AMD RX 6000 or newer, NVIDIA RTX, or Intel Arc)";
+        } else {
+            FeatureChain f;
+            vkGetPhysicalDeviceFeatures2(p, &f.f2);
+#define X(n) if (!f.n) { d.why = "missing feature " #n; }
+            NEEDED(X)
+#undef X
+        }
+        d.usable = d.why.empty();
+        list.push_back(d);
+    }
+    auto rank = [](const GpuDeviceInfo& d) {
+        int t = d.type == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ? 0 : d.type == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU ? 1 : d.type == VK_PHYSICAL_DEVICE_TYPE_CPU ? 3 : 2;
+        return (d.usable ? 0 : 10) + t;
+    };
+    std::stable_sort(list.begin(), list.end(), [&](const GpuDeviceInfo& a, const GpuDeviceInfo& b) {
+        return rank(a) != rank(b) ? rank(a) < rank(b) : a.memory > b.memory;
+    });
+    char want[128] = {};
+    if (GetEnvironmentVariableA("BAKERYVK_DEVICE", want, sizeof(want))) {
+        std::stable_partition(list.begin(), list.end(), [&](const GpuDeviceInfo& d) { return d.usable && strstr(d.name.c_str(), want); });
+    }
+    for (auto& d : list) {
+        if (!d.usable) {
+            logf("GPU \"%s\" cannot be used: %s", d.name.c_str(), d.why.c_str());
+        }
+    }
+    return list;
+}
+
+Gpu::Gpu(const GpuDeviceInfo& d) : info(d) {
+    uint32_t qn = 0;
+    vkGetPhysicalDeviceQueueFamilyProperties(d.phys, &qn, nullptr);
+    std::vector<VkQueueFamilyProperties> q(qn);
+    vkGetPhysicalDeviceQueueFamilyProperties(d.phys, &qn, q.data());
+    // A compute-only queue keeps the desktop responsive and is not subject to the graphics queue's scheduling.
+    int fam = -1;
+    for (uint32_t i = 0; i < qn; i++) {
+        if ((q[i].queueFlags & VK_QUEUE_COMPUTE_BIT) && (fam < 0 || !(q[i].queueFlags & VK_QUEUE_GRAPHICS_BIT))) {
+            fam = (int)i;
+            if (!(q[i].queueFlags & VK_QUEUE_GRAPHICS_BIT)) {
+                break;
+            }
+        }
+    }
+    if (fam < 0) {
+        throw std::runtime_error("no compute queue");
+    }
+    float prio = 0.5f;
+    VkDeviceQueueCreateInfo qi{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
+    qi.queueFamilyIndex = fam;
+    qi.queueCount = 1;
+    qi.pQueuePriorities = &prio;
+    FeatureChain f;
+#define X(n) f.n = VK_TRUE;
+    NEEDED(X)
+#undef X
+    std::vector<const char*> ext = {"VK_KHR_ray_query", "VK_KHR_acceleration_structure", "VK_KHR_deferred_host_operations"};
+    uint32_t en = 0;
+    vkEnumerateDeviceExtensionProperties(d.phys, nullptr, &en, nullptr);
+    std::vector<VkExtensionProperties> ex(en);
+    vkEnumerateDeviceExtensionProperties(d.phys, nullptr, &en, ex.data());
+    for (auto& e : ex) {
+        if (!strcmp(e.extensionName, "VK_EXT_memory_budget")) {
+            memoryBudget = true;
+            ext.push_back("VK_EXT_memory_budget");
+        }
+    }
+    VkDeviceCreateInfo ci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
+    ci.pNext = &f.f2;
+    ci.queueCreateInfoCount = 1;
+    ci.pQueueCreateInfos = &qi;
+    ci.enabledExtensionCount = (uint32_t)ext.size();
+    ci.ppEnabledExtensionNames = ext.data();
+    vkCheck(vkCreateDevice(d.phys, &ci, nullptr, &dev), "vkCreateDevice");
+#define X(n) n = (PFN_##n)vkGetDeviceProcAddr(dev, #n); if (!n) { throw std::runtime_error("missing Vulkan function " #n); }
+    VK_FUNCS(X)
+#undef X
+    vkGetDeviceQueue(dev, fam, 0, &queue);
+    vkGetPhysicalDeviceMemoryProperties(d.phys, &memProps);
+    VkPhysicalDeviceVulkan12Properties p12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES};
+    VkPhysicalDeviceAccelerationStructurePropertiesKHR ap{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_PROPERTIES_KHR};
+    ap.pNext = &p12;
+    VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+    p2.pNext = &ap;
+    vkGetPhysicalDeviceProperties2(d.phys, &p2);
+    scratchAlign = std::max(1u, ap.minAccelerationStructureScratchOffsetAlignment);
+    floatControls = p12.shaderSignedZeroInfNanPreserveFloat32;
+    VkCommandPoolCreateInfo pi{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+    pi.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+    pi.queueFamilyIndex = fam;
+    vkCheck(vkCreateCommandPool(dev, &pi, nullptr, &pool), "vkCreateCommandPool");
+    VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+    ai.commandPool = pool;
+    ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    ai.commandBufferCount = 1;
+    vkCheck(vkAllocateCommandBuffers(dev, &ai, &cmd), "vkAllocateCommandBuffers");
+    VkFenceCreateInfo fi{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    vkCheck(vkCreateFence(dev, &fi, nullptr, &fence), "vkCreateFence");
+    std::vector<char> blob;
+    if (FILE* fp = fopen((cacheDir() + "\\pipelines.bin").c_str(), "rb")) {
+        fseek(fp, 0, SEEK_END);
+        long n = ftell(fp);
+        fseek(fp, 0, SEEK_SET);
+        blob.resize(n > 0 ? n : 0);
+        if (n > 0 && fread(blob.data(), 1, n, fp) != (size_t)n) {
+            blob.clear();
+        }
+        fclose(fp);
+    }
+    VkPipelineCacheCreateInfo pc{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
+    pc.initialDataSize = blob.size();
+    pc.pInitialData = blob.data();
+    if (vkCreatePipelineCache(dev, &pc, nullptr, &pcache) != VK_SUCCESS) {
+        pc.initialDataSize = 0;
+        vkCheck(vkCreatePipelineCache(dev, &pc, nullptr, &pcache), "vkCreatePipelineCache");
+    }
+    const VkDeviceSize kStage = 32 << 20;
+    upBuf = createBuffer(kStage, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, Upload);
+    downBuf = createBuffer(kStage, VK_BUFFER_USAGE_TRANSFER_DST_BIT, Readback);
+}
+
+void Gpu::savePipelineCache() {
+    if (!pcacheDirty) {
+        return;
+    }
+    pcacheDirty = false;
+    size_t n = 0;
+    if (vkGetPipelineCacheData(dev, pcache, &n, nullptr) != VK_SUCCESS || !n) {
+        return;
+    }
+    std::vector<char> b(n);
+    if (vkGetPipelineCacheData(dev, pcache, &n, b.data()) != VK_SUCCESS) {
+        return;
+    }
+    // several bake processes can run at once, so write aside and swap in
+    std::string dst = cacheDir() + "\\pipelines.bin", tmp = dst + "." + std::to_string(GetCurrentProcessId());
+    if (FILE* fp = fopen(tmp.c_str(), "wb")) {
+        bool ok = fwrite(b.data(), 1, n, fp) == n;
+        fclose(fp);
+        if (!ok || !MoveFileExA(tmp.c_str(), dst.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+            DeleteFileA(tmp.c_str());
+        }
+    }
+}
+
+Gpu::~Gpu() {
+    if (!dev) {
+        return;
+    }
+    vkDeviceWaitIdle(dev);
+    destroy(upBuf);
+    destroy(downBuf);
+    vkDestroyPipelineCache(dev, pcache, nullptr);
+    vkDestroyFence(dev, fence, nullptr);
+    vkDestroyCommandPool(dev, pool, nullptr);
+    for (auto& kv : blocks) {
+        for (auto& b : kv.second) {
+            vkFreeMemory(dev, b->mem, nullptr);
+        }
+    }
+    vkDestroyDevice(dev, nullptr);
+}
+
+uint32_t Gpu::memType(uint32_t bits, VkMemoryPropertyFlags want, VkMemoryPropertyFlags prefer) {
+    for (int pass = 0; pass < 2; pass++) {
+        VkMemoryPropertyFlags w = pass == 0 ? want | prefer : want;
+        for (uint32_t i = 0; i < memProps.memoryTypeCount; i++) {
+            VkMemoryPropertyFlags f = memProps.memoryTypes[i].propertyFlags;
+            // AMD exposes "device coherent" debugging types that must not be used without their feature
+            if (f & (VK_MEMORY_PROPERTY_DEVICE_COHERENT_BIT_AMD | VK_MEMORY_PROPERTY_PROTECTED_BIT)) {
+                continue;
+            }
+            if ((bits & (1u << i)) && (f & w) == w) {
+                return i;
+            }
+        }
+    }
+    throw std::runtime_error("no suitable memory type");
+}
+
+Allocation Gpu::alloc(const VkMemoryRequirements& r, uint32_t type, bool image) {
+    const VkDeviceSize kBlock = 64 << 20;
+    VkMemoryAllocateFlagsInfo fl{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO};
+    fl.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
+    VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    ai.pNext = &fl;
+    ai.memoryTypeIndex = type;
+    Allocation a;
+    a.size = r.size;
+    bool mappable = memProps.memoryTypes[type].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
+    if (r.size > kBlock / 4 || mappable) {
+        ai.allocationSize = r.size;
+        vkCheck(vkAllocateMemory(dev, &ai, nullptr, &a.mem), "allocating GPU memory");
+        return a;
+    }
+    auto& list = blocks[type * 2 + (image ? 1 : 0)];
+    for (int attempt = 0; attempt < 2; attempt++) {
+        for (auto& b : list) {
+            for (auto it = b->freeRanges.begin(); it != b->freeRanges.end(); ++it) {
+                VkDeviceSize s = it->first, e = s + it->second;
+                VkDeviceSize o = (s + r.alignment - 1) / r.alignment * r.alignment;
+                if (o + r.size > e) {
+                    continue;
+                }
+                b->freeRanges.erase(it);
+                if (o > s) {
+                    b->freeRanges[s] = o - s;
+                }
+                if (e > o + r.size) {
+                    b->freeRanges[o + r.size] = e - o - r.size;
+                }
+                a.mem = b->mem;
+                a.offset = o;
+                a.block = b.get();
+                return a;
+            }
+        }
+        std::unique_ptr<MemBlock> nb(new MemBlock);
+        ai.allocationSize = kBlock;
+        vkCheck(vkAllocateMemory(dev, &ai, nullptr, &nb->mem), "allocating GPU memory");
+        nb->size = kBlock;
+        nb->freeRanges[0] = kBlock;
+        list.push_back(std::move(nb));
+    }
+    throw std::runtime_error("allocator");
+}
+
+void Gpu::release(Allocation& a) {
+    if (!a.mem) {
+        return;
+    }
+    if (!a.block) {
+        vkFreeMemory(dev, a.mem, nullptr);
+    } else {
+        auto& f = a.block->freeRanges;
+        auto it = f.emplace(a.offset, a.size).first;
+        auto nx = std::next(it);
+        if (nx != f.end() && it->first + it->second == nx->first) {
+            it->second += nx->second;
+            f.erase(nx);
+        }
+        if (it != f.begin()) {
+            auto pv = std::prev(it);
+            if (pv->first + pv->second == it->first) {
+                pv->second += it->second;
+                f.erase(it);
+            }
+        }
+    }
+    a = Allocation();
+}
+
+GpuBuffer Gpu::createBuffer(VkDeviceSize size, VkBufferUsageFlags usage, Kind kind) {
+    GpuBuffer b;
+    b.size = std::max<VkDeviceSize>(size, 16);
+    VkBufferCreateInfo ci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    ci.size = b.size;
+    ci.usage = usage | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+    vkCheck(vkCreateBuffer(dev, &ci, nullptr, &b.buf), "vkCreateBuffer");
+    VkMemoryRequirements r;
+    vkGetBufferMemoryRequirements(dev, b.buf, &r);
+    uint32_t t = kind == Local ? memType(r.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0)
+                 : kind == Upload ? memType(r.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 0)
+                 : memType(r.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+    // dedicated allocations for host visible memory keep mapping trivial
+    try {
+        b.mem = alloc(r, t, false);
+    } catch (...) {
+        vkDestroyBuffer(dev, b.buf, nullptr);
+        throw;
+    }
+    vkCheck(vkBindBufferMemory(dev, b.buf, b.mem.mem, b.mem.offset), "vkBindBufferMemory");
+    if (kind != Local) {
+        vkCheck(vkMapMemory(dev, b.mem.mem, b.mem.offset, VK_WHOLE_SIZE, 0, &b.mapped), "vkMapMemory");
+    }
+    VkBufferDeviceAddressInfo ai{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
+    ai.buffer = b.buf;
+    b.addr = vkGetBufferDeviceAddress(dev, &ai);
+    return b;
+}
+
+void Gpu::destroy(GpuBuffer& b) {
+    if (b.buf) {
+        vkDestroyBuffer(dev, b.buf, nullptr);
+        release(b.mem);
+    }
+    b = GpuBuffer();
+}
+
+VkCommandBuffer Gpu::begin() {
+    VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    vkCheck(vkResetCommandBuffer(cmd, 0), "vkResetCommandBuffer");
+    vkCheck(vkBeginCommandBuffer(cmd, &bi), "vkBeginCommandBuffer");
+    return cmd;
+}
+
+void Gpu::submit() {
+    // Every submission is waited for, so one full barrier at the end covers ordering and host visibility.
+    VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    mb.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+    mb.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_HOST_READ_BIT;
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
+    vkCheck(vkEndCommandBuffer(cmd), "vkEndCommandBuffer");
+    VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+    si.commandBufferCount = 1;
+    si.pCommandBuffers = &cmd;
+    vkCheck(vkResetFences(dev, 1, &fence), "vkResetFences");
+    vkCheck(vkQueueSubmit(queue, 1, &si, fence), "submitting GPU work");
+    vkCheck(vkWaitForFences(dev, 1, &fence, VK_TRUE, UINT64_MAX), "waiting for the GPU");
+}
+
+void Gpu::upload(const GpuBuffer& dst, const void* src, VkDeviceSize size, VkDeviceSize offset) {
+    for (VkDeviceSize o = 0; o < size; o += upBuf.size) {
+        VkBufferCopy c{0, offset + o, std::min(upBuf.size, size - o)};
+        memcpy(upBuf.mapped, (const char*)src + o, c.size);
+        vkCmdCopyBuffer(begin(), upBuf.buf, dst.buf, 1, &c);
+        submit();
+    }
+}
+
+void Gpu::download(const GpuBuffer& src, void* dst, VkDeviceSize size, VkDeviceSize offset) {
+    for (VkDeviceSize o = 0; o < size; o += downBuf.size) {
+        VkBufferCopy c{offset + o, 0, std::min(downBuf.size, size - o)};
+        vkCmdCopyBuffer(begin(), src.buf, downBuf.buf, 1, &c);
+        submit();
+        memcpy((char*)dst + o, downBuf.mapped, c.size);
+    }
+}
+
+uint64_t Gpu::availableMemory() {
+    uint64_t best = info.memory;
+    if (memoryBudget) {
+        VkPhysicalDeviceMemoryBudgetPropertiesEXT bp{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
+        VkPhysicalDeviceMemoryProperties2 mp{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2};
+        mp.pNext = &bp;
+        vkGetPhysicalDeviceMemoryProperties2(info.phys, &mp);
+        best = 0;
+        for (uint32_t i = 0; i < mp.memoryProperties.memoryHeapCount; i++) {
+            if (mp.memoryProperties.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) {
+                best = std::max<uint64_t>(best, bp.heapBudget[i] > bp.heapUsage[i] ? bp.heapBudget[i] - bp.heapUsage[i] : 0);
+            }
+        }
+    }
+    return best;
+}
