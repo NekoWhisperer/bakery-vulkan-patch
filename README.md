@@ -122,3 +122,13 @@ between the priority settings is not measured.
 - Directional, RNM, SH and L2 outputs run without errors, but most of their values were not checked.
 - Compositing and the OpenImageDenoise step give correct results.
 - Not tested: subsurface scattering, baked LODs, and network baking.
+
+## Third-party licenses
+
+The DLL contains code from these projects. Their license texts are in `licenses` in the repository, and in
+`Assets/BakeryVulkan` in the Unity package.
+
+- glslang 15.1.0, including the Khronos SPIR-V headers
+- Vulkan-Headers 1.3.296
+- GCC 13.2.0 runtime libraries (libstdc++, libgcc)
+- MinGW-w64 11.0.1 runtime and winpthreads

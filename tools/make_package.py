@@ -2,7 +2,9 @@
 
 usage: make_package.py <existing BakeryVulkan .unitypackage> <output .unitypackage>
 Asset IDs and .meta files come from the existing package; file contents come from this repository.
+Files that the existing package does not have get an ID made from their path, so it is the same in every build.
 """
+import hashlib
 import os
 import struct
 import sys
@@ -14,7 +16,20 @@ MTIME = 1767000000
 FILES = {
     "Assets/Editor/x64/Bakery/optix.6.0.0.dll": "Assets/Editor/x64/Bakery/optix.6.0.0.dll",
     "Assets/BakeryVulkan/README.md": "README.md",
+    "Assets/BakeryVulkan/LICENSE-glslang.txt": "licenses/glslang.txt",
+    "Assets/BakeryVulkan/LICENSE-Vulkan-Headers.txt": "licenses/Vulkan-Headers-Apache-2.0.txt",
+    "Assets/BakeryVulkan/LICENSE-SPIRV-Headers.txt": "licenses/SPIRV-Headers.txt",
+    "Assets/BakeryVulkan/LICENSE-GCC-runtime.txt": "licenses/gcc-runtime.txt",
+    "Assets/BakeryVulkan/LICENSE-MinGW-w64.txt": "licenses/mingw-w64-runtime.txt",
 }
+TEXT_META = """fileFormatVersion: 2
+guid: %s
+TextScriptImporter:
+  externalObjects: {}
+  userData: 
+  assetBundleName: 
+  assetBundleVariant: 
+"""
 
 
 def header(name, size, kind, mode):
@@ -37,6 +52,12 @@ def main():
     source = tarfile.open(sys.argv[1])
     members = [(m.name.rstrip("/"), None if m.isdir() else source.extractfile(m).read()) for m in source]
     paths = {n.split("/")[0]: d.split(b"\n")[0].decode() for n, d in members if n.endswith("/pathname")}
+    for path in FILES:
+        if path not in paths.values():
+            guid = hashlib.md5(path.encode()).hexdigest()
+            paths[guid] = path
+            members += [(guid, None), (guid + "/asset", b""), (guid + "/asset.meta", (TEXT_META % guid).encode()),
+                        (guid + "/pathname", path.encode() + b"\n00")]
     out = b""
     for name, data in members:
         if data is None:
