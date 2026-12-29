@@ -11,7 +11,7 @@ Requirements: 64-bit Windows, a current graphics driver, and a GPU with hardware
 
 1. Import Bakery first, if it is not in the project yet.
 2. In Unity, choose **Assets > Import Package > Custom Package** and select
-   `BakeryVulkan-AMD-v0.2.0.unitypackage`. Keep every item ticked and click **Import**.
+   `BakeryVulkan-AMD-v0.3.0.unitypackage`. Keep every item ticked and click **Import**.
    This overwrites Bakery's `optix.6.0.0.dll`. Your backup is the Bakery package itself.
    (By hand instead: with Unity closed, copy the DLL from the zip into
    `Assets/Editor/x64/Bakery/`, and leave the `.meta` file as it is.)
@@ -33,7 +33,10 @@ If Bakery says "This scene has RTX disabled", choose **Always enable**.
 - **RTX mode: on.** The non-RTX mode uses a different Nvidia library, which is not replaced.
 - **Denoiser: OpenImageDenoise.** It runs on the CPU. The OptiX denoisers and
   OpenImageDenoise2 (CUDA) need an Nvidia card.
-- **Terrain optimization: off.** Bakery itself does not support it in RTX mode.
+- **Terrain optimization: off.** Bakery itself does not support it in RTX mode, and the bake stops with
+  "Error 1281". "Set recommended as default" does not turn it off in a scene that already exists:
+  set **Settings mode** to **Advanced**, open **Performance**, untick **Terrain optimization**, and
+  repeat this for each scene with a terrain.
 
 ## If something goes wrong
 
@@ -43,12 +46,29 @@ If Bakery says "This scene has RTX disabled", choose **Always enable**.
   for example `6700`.
 - A Bakery update can put the Nvidia file back. Import this package again after an update.
 
-## Going back to the previous version
+## If baking makes the PC stutter
 
-Import `BakeryVulkan-AMD-v0.1.0.unitypackage` again. It puts the previous DLL back in the same place.
-Restart Unity afterwards. The log file shows which version ran: "BakeryVulkan 0.2.0" or "BakeryVulkan 0.1.0".
+Set **GPU priority** to **Low**. "Very low" cuts lightmaps into 32x32 pixel tiles, which can make the bake
+much slower. `log.txt` has one line for each step with its duration, the longest piece of GPU work, and
+"low priority" if the driver lets the desktop go first.
 
-In the git repository, tag `v0.1.0` is the previous version and `v0.2.0` is this one.
+## Going back to an earlier version
+
+Close Unity and open it again, then import `BakeryVulkan-AMD-v0.2.0.unitypackage` (or `-v0.1.0`). It puts the
+earlier DLL back in the same place. The log file shows which version ran: "BakeryVulkan 0.3.0", "BakeryVulkan 0.2.0"
+or "BakeryVulkan 0.1.0".
+
+In the git repository, the tags `v0.1.0`, `v0.2.0` and `v0.3.0` are these versions.
+
+## What changed in version 0.3.0
+
+- GPU work is sent in pieces of about 16 ms instead of 150 ms, starting with small ones, and with low
+  priority if the driver allows it. A launch needs one submission where it needed several.
+- Meshes are split into ray tracing structures of at most 500000 triangles, which are then compacted.
+  Large terrains need less video memory, no longer depend on one very large block of it, and are not
+  prepared in one long piece of GPU work.
+- Memory bugs are fixed: leaks, use after free and crashes, almost all after a failed call or when memory runs out.
+- The log says which call was rejected, and how much memory was wanted and free when it runs out.
 
 ## What changed in version 0.2.0
 
@@ -69,10 +89,13 @@ Import Bakery's own package again with only `optix.6.0.0.dll` ticked, then delet
 ## What was tested
 
 Bakery's own unmodified lightmapper was run with this library on a software Vulkan device, because
-no AMD card was available. The previous version was confirmed working by its first user. Version 0.2.0 has
-not run on a real AMD GPU or inside Unity yet.
+no AMD card was available. An earlier version was confirmed working by its first user on an RX 6700 XT.
+Version 0.3.0 has not run on a real AMD GPU or inside Unity yet, so its effect on stutter is not measured.
 
-- Version 0.2.0 gives byte-identical files to the previous version in 23 test passes (33 files).
+- Version 0.3.0 gives byte-identical files to the earlier versions in 23 test passes (33 files), also with
+  every allocation of the DLL guarded against overruns and use after free.
+- `tests/native` runs the DLL's code under AddressSanitizer, and makes Vulkan calls and allocations fail one at a time.
+- A terrain of 24.5 million triangles bakes with a simulated limit of 2 GB for one block. Version 0.2.0 fails there.
 
 - Bakery's built-in hardware test gives a file identical to the reference that ships with Bakery.
 - Sun, sky, point, spot, area (plain and textured), cookie, cubemap and batched lights, bounce light, AO, cutout shadows
