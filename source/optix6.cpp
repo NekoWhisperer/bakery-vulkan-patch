@@ -11,7 +11,7 @@
 #include <fstream>
 #include <sstream>
 
-static const char* kVersion = "0.1.0";
+static const char* kVersion = "0.2.0";
 typedef size_t RTsize;
 enum RTresult {
     RT_SUCCESS = 0, RT_ERROR_INVALID_CONTEXT = 0x500, RT_ERROR_INVALID_VALUE = 0x501, RT_ERROR_MEMORY_ALLOCATION_FAILED = 0x502,
@@ -540,19 +540,17 @@ struct Ctx : Obj {
         for (char c : glsl + kVersion) {
             h = (h ^ (uint8_t)c) * 1099511628211ull;
         }
-        char name[64];
-        snprintf(name, sizeof(name), "\\%016llx.spv", (unsigned long long)h);
-        std::string path = cacheDir() + name;
-        std::vector<uint32_t> spv;
-        if (FILE* f = fopen(path.c_str(), "rb")) {
-            uint32_t len = 0;
-            if (fread(&len, 4, 1, f) == 1 && len > 5 && len < (64u << 20)) {
-                spv.resize(len);
-                if (fread(spv.data(), 4, len, f) != len || spv[0] != 0x07230203) {
-                    spv.clear();
-                }
+        wchar_t name[32];
+        swprintf(name, 32, L"%016llx.spv", (unsigned long long)h);
+        std::vector<char> cached = readCache(name, h);
+        std::vector<uint32_t> spv(cached.size() / 4);
+        if (cached.size() % 4 || spv.size() < 6) {
+            spv.clear();
+        } else {
+            memcpy(spv.data(), cached.data(), cached.size());
+            if (spv[0] != 0x07230203) {
+                spv.clear();
             }
-            fclose(f);
         }
         if (spv.empty()) {
             static bool init = glslang::InitializeProcess();
@@ -573,15 +571,7 @@ struct Ctx : Obj {
                 throw std::runtime_error("internal shader link error");
             }
             glslang::GlslangToSpv(*p.getIntermediate(EShLangCompute), spv);
-            std::string tmp = path + "." + std::to_string(GetCurrentProcessId());
-            if (FILE* f = fopen(tmp.c_str(), "wb")) {
-                uint32_t len = (uint32_t)spv.size();
-                bool ok = fwrite(&len, 4, 1, f) == 1 && fwrite(spv.data(), 4, len, f) == len;
-                fclose(f);
-                if (!ok || !MoveFileExA(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING)) {
-                    DeleteFileA(tmp.c_str());
-                }
-            }
+            writeCache(name, h, spv.data(), spv.size() * 4);
         }
         VkShaderModuleCreateInfo mi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
         mi.codeSize = spv.size() * 4;
@@ -991,6 +981,9 @@ struct Ctx : Obj {
             for (Instance* gi : scene->instances) {
                 HitKind k;
                 GeometryBase* g = gi->geom;
+                if (!g) {
+                    throw std::runtime_error("a geometry instance has no geometry");
+                }
                 k.triangles = g->type == T_TRIANGLES;
                 k.attrib = g->attrib ? g->attrib->info : nullptr;
                 k.isect = g->isect ? g->isect->info : nullptr;
@@ -1088,6 +1081,8 @@ template <class F> static RTresult guard(const char* fn, Ctx* c, F f) {
         return failure(c, fn, "out of system memory", RT_ERROR_MEMORY_ALLOCATION_FAILED);
     } catch (std::exception& e) {
         return failure(c, fn, e.what(), RT_ERROR_INVALID_SOURCE);
+    } catch (...) {
+        return failure(c, fn, "unknown error", RT_ERROR_INVALID_SOURCE);
     }
 }
 
@@ -1104,8 +1099,11 @@ static bool trace() {
 #define API extern "C" __declspec(dllexport) RTresult __cdecl
 #define CTX(o) ((o)->ctx)
 #define NEED(x) if (!(x)) { return RT_ERROR_INVALID_VALUE; }
+// Bakery ignores some failed calls and goes on to use the handle, so a failure must leave an empty handle, not a random one.
+#define CLEAR(p) if (p) { *(p) = nullptr; }
 
 API rtContextCreate(Ctx** out) {
+    CLEAR(out);
     NEED(out);
     return guard("rtContextCreate", nullptr, [&]() {
         auto& d = Gpu::devices();
@@ -1200,12 +1198,12 @@ API rtGlobalSetAttribute(int, RTsize, const void*) {
     return RT_SUCCESS;
 }
 API rtContextSetEntryPointCount(Ctx* c, unsigned n) {
-    NEED(c);
+    NEED(c && n <= 256);
     c->raygen.resize(n);
     return RT_SUCCESS;
 }
 API rtContextSetRayTypeCount(Ctx* c, unsigned n) {
-    NEED(c);
+    NEED(c && n <= 16);
     c->miss.resize(n);
     return RT_SUCCESS;
 }
@@ -1241,10 +1239,12 @@ static RTresult declare(VarMap& m, Ctx* c, const char* n, Variable** v) {
     return RT_SUCCESS;
 }
 API rtContextDeclareVariable(Ctx* c, const char* n, Variable** v) {
+    CLEAR(v);
     NEED(c);
     return declare(c->vars, c, n, v);
 }
 API rtGeometryInstanceDeclareVariable(Instance* g, const char* n, Variable** v) {
+    CLEAR(v);
     NEED(g);
     return declare(g->vars, CTX(g), n, v);
 }
@@ -1260,6 +1260,7 @@ static RTresult setVar(Variable* v, const void* p, size_t n) {
     return RT_SUCCESS;
 }
 API rtVariableSet1f(Variable* v, float a) {
+    NEED(v);
     TR("%s=%g", v->name.c_str(), a);
     return setVar(v, &a, 4);
 }
@@ -1268,6 +1269,7 @@ API rtVariableSet2f(Variable* v, float a, float b) {
     return setVar(v, f, 8);
 }
 API rtVariableSet3f(Variable* v, float a, float b, float d) {
+    NEED(v);
     TR("%s=%g,%g,%g", v->name.c_str(), a, b, d);
     float f[] = {a, b, d};
     return setVar(v, f, 12);
@@ -1280,6 +1282,7 @@ API rtVariableSet4fv(Variable* v, const float* f) {
     return setVar(v, f, 16);
 }
 API rtVariableSet1i(Variable* v, int a) {
+    NEED(v);
     TR("%s=%d", v->name.c_str(), a);
     return setVar(v, &a, 4);
 }
@@ -1306,6 +1309,7 @@ API rtVariableSetObject(Variable* v, Obj* o) {
 
 // ---- programs
 API rtProgramCreateFromPTXFile(Ctx* c, const char* file, const char* entry, Program** out) {
+    CLEAR(out);
     NEED(c && file && entry && out);
     return guard("rtProgramCreateFromPTXFile", c, [&]() {
         std::string key = std::string(file) + "|" + entry;
@@ -1317,6 +1321,11 @@ API rtProgramCreateFromPTXFile(Ctx* c, const char* file, const char* entry, Prog
                 if (!f) {
                     return failure(c, "rtProgramCreateFromPTXFile", std::string("cannot open ") + file, RT_ERROR_FILE_NOT_FOUND);
                 }
+                f.seekg(0, std::ios::end);
+                if (!f || f.tellg() > 16 * 1024 * 1024) {
+                    return failure(c, "rtProgramCreateFromPTXFile", std::string("not a program file: ") + file, RT_ERROR_INVALID_SOURCE);
+                }
+                f.seekg(0);
                 std::stringstream ss;
                 ss << f.rdbuf();
                 mod = PtxModule::parse(file, ss.str());
@@ -1338,6 +1347,7 @@ API rtProgramValidate(Program*) {
 
 // ---- buffers
 API rtBufferCreate(Ctx* c, unsigned desc, Buffer** b) {
+    CLEAR(b);
     NEED(c && b);
     *b = c->add(new Buffer(c));
     (*b)->desc = desc;
@@ -1358,13 +1368,14 @@ API rtBufferSetFormat(Buffer* b, unsigned f) {
     return RT_SUCCESS;
 }
 API rtBufferSetElementSize(Buffer* b, RTsize s) {
-    NEED(b);
+    NEED(b && !b->mapCount && s <= 65536);
     b->userSize = s;
     resized(b);
     return RT_SUCCESS;
 }
 static RTresult setSize(Buffer* b, uint32_t dims, size_t w, size_t h, size_t d) {
-    NEED(b && !b->mapCount);
+    // Bakery's largest buffers are a few GB; the limits also keep the size calculations from overflowing
+    NEED(b && !b->mapCount && w <= (1ull << 32) && h <= 65536 && d <= 65536 && w * h <= (1ull << 34) && w * h * d <= (1ull << 34));
     b->dims = dims;
     if (b->w != w || b->h != h || b->d != d) {
         b->w = w;
@@ -1384,12 +1395,13 @@ API rtBufferSetSize3D(Buffer* b, RTsize w, RTsize h, RTsize d) {
     return setSize(b, 3, w, h, d);
 }
 API rtBufferSetMipLevelCount(Buffer* b, unsigned n) {
-    NEED(b && n);
+    NEED(b && n && n <= 32 && !b->mapCount);
     b->levels = n;
     resized(b);
     return RT_SUCCESS;
 }
 API rtBufferMapEx(Buffer* b, unsigned flags, unsigned level, void*, void** out) {
+    CLEAR(out);
     NEED(b && out && level < b->levels);
     return guard("rtBufferMap", b->ctx, [&]() {
         b->ctx->toHost(b);
@@ -1400,6 +1412,7 @@ API rtBufferMapEx(Buffer* b, unsigned flags, unsigned level, void*, void** out) 
     });
 }
 API rtBufferMap(Buffer* b, void** out) {
+    CLEAR(out);
     NEED(b);
     // OUTPUT-only buffers are mapped for reading, but writing to them is allowed too
     return rtBufferMapEx(b, 2, 0, nullptr, out);
@@ -1426,6 +1439,7 @@ API rtBufferGetId(Buffer* b, int* id) {
     return RT_SUCCESS;
 }
 API rtBufferGetDevicePointer(Buffer* b, int, void** p) {
+    CLEAR(p);
     NEED(b && p);
     return failure(b->ctx, "rtBufferGetDevicePointer", "CUDA device pointers do not exist on this GPU", RT_ERROR_NOT_SUPPORTED);
 }
@@ -1462,6 +1476,7 @@ API rtBufferDestroy(Buffer* b) {
 
 // ---- textures
 API rtTextureSamplerCreate(Ctx* c, Sampler** s) {
+    CLEAR(s);
     NEED(c && s);
     *s = c->add(new Sampler(c));
     (*s)->id = (int)c->samplers.size();
@@ -1530,6 +1545,7 @@ API rtTextureSamplerSetBuffer(Sampler* s, unsigned, unsigned, Buffer* b) {
 
 // ---- scene
 API rtAccelerationCreate(Ctx* c, Accel** a) {
+    CLEAR(a);
     NEED(c && a);
     *a = c->add(new Accel(c));
     return RT_SUCCESS;
@@ -1546,11 +1562,13 @@ API rtAccelerationSetTraverser(Accel*, const char*) {
     return RT_SUCCESS;
 }
 API rtGroupCreate(Ctx* c, Group** g) {
+    CLEAR(g);
     NEED(c && g);
     *g = c->add(new Group(T_GROUP, c));
     return RT_SUCCESS;
 }
 API rtGeometryGroupCreate(Ctx* c, Group** g) {
+    CLEAR(g);
     NEED(c && g);
     *g = c->add(new Group(T_GGROUP, c));
     return RT_SUCCESS;
@@ -1580,6 +1598,7 @@ API rtGeometryGroupSetChild(Group* g, unsigned i, Obj* o) {
     return rtGroupSetChild(g, i, o);
 }
 API rtGeometryInstanceCreate(Ctx* c, Instance** g) {
+    CLEAR(g);
     NEED(c && g);
     *g = c->add(new Instance(c));
     return RT_SUCCESS;
@@ -1605,28 +1624,31 @@ API rtGeometryInstanceSetMaterial(Instance* i, unsigned k, Material* m) {
     return RT_SUCCESS;
 }
 API rtMaterialCreate(Ctx* c, Material** m) {
+    CLEAR(m);
     NEED(c && m);
     *m = c->add(new Material(c));
     return RT_SUCCESS;
 }
 API rtMaterialSetClosestHitProgram(Material* m, unsigned r, Program* p) {
-    NEED(m);
+    NEED(m && r < 16);
     TR("closesthit[%u]=%s", r, p ? p->info->mod->file.c_str() : "null");
     m->ch[r] = p;
     return RT_SUCCESS;
 }
 API rtMaterialSetAnyHitProgram(Material* m, unsigned r, Program* p) {
-    NEED(m);
+    NEED(m && r < 16);
     TR("anyhit[%u]=%s", r, p ? p->info->mod->file.c_str() : "null");
     m->ah[r] = p;
     return RT_SUCCESS;
 }
 API rtGeometryCreate(Ctx* c, GeometryBase** g) {
+    CLEAR(g);
     NEED(c && g);
     *g = c->add(new GeometryBase(T_GEOMETRY, c));
     return RT_SUCCESS;
 }
 API rtGeometryTrianglesCreate(Ctx* c, GeometryBase** g) {
+    CLEAR(g);
     NEED(c && g);
     *g = c->add(new GeometryBase(T_TRIANGLES, c));
     return RT_SUCCESS;
@@ -1647,13 +1669,13 @@ API rtGeometrySetBoundingBoxProgram(GeometryBase* g, Program* p) {
 }
 API rtGeometrySetIntersectionProgram(GeometryBase* g, Program* p) {
     NEED(g);
-    TR("intersection=%s", p->info->mod->file.c_str());
+    TR("intersection=%s", !p ? "null" : p->info->mod->file.c_str());
     g->isect = p;
     return RT_SUCCESS;
 }
 API rtGeometryTrianglesSetAttributeProgram(GeometryBase* g, Program* p) {
     NEED(g);
-    TR("attribute=%s", p->info->mod->file.c_str());
+    TR("attribute=%s", !p ? "null" : p->info->mod->file.c_str());
     g->attrib = p;
     return RT_SUCCESS;
 }

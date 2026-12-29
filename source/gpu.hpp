@@ -39,7 +39,11 @@ struct GpuError : std::runtime_error {
 };
 
 void logf(const char* fmt, ...);
-std::string cacheDir();
+const std::wstring& cacheDir();
+uint64_t hash64(const void* p, size_t n, uint64_t h = 14695981039346656037ull);
+// A missing, damaged or outdated cache file gives an empty result.
+std::vector<char> readCache(const std::wstring& name, uint64_t key);
+void writeCache(const std::wstring& name, uint64_t key, const void* data, size_t size);
 
 struct MemBlock {
     VkDeviceMemory mem = VK_NULL_HANDLE;
@@ -84,6 +88,7 @@ struct Gpu {
     bool floatControls = false;
     bool memoryBudget = false;
     bool pcacheDirty = false;
+    uint64_t pcacheKey = 0;
     std::map<uint32_t, std::vector<std::unique_ptr<MemBlock>>> blocks;  // key: memory type * 2 + isImage
     GpuBuffer upBuf, downBuf;
 

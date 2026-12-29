@@ -8,13 +8,37 @@
 #include <string>
 #include <vector>
 
+// A vector whose element access is always range checked. Program files come from disk, so a damaged one must end in
+// an error message and never in a read or write outside the array.
+template <class T> struct Vec : std::vector<T> {
+    typedef std::vector<T> Base;
+    using Base::Base;
+    Vec() {}
+    T& operator[](size_t i) {
+        return Base::at(i);
+    }
+    const T& operator[](size_t i) const {
+        return Base::at(i);
+    }
+    T& back() {
+        return Base::at(Base::size() - 1);
+    }
+    const T& back() const {
+        return Base::at(Base::size() - 1);
+    }
+    void pop_back() {
+        back();
+        Base::pop_back();
+    }
+};
+
 enum class SymKind { Buffer, Data, TexRef, Const, Attribute, Payload, LaunchIndex, LaunchDim, CurrentRay, IsectDist, Internal };
 
 struct Symbol {
     std::string name;
     SymKind kind = SymKind::Data;
     uint32_t size = 0;              // bytes
-    std::vector<uint8_t> init;
+    Vec<uint8_t> init;
     std::string attr;               // attribute name for SymKind::Attribute
     bool hasTypeInfo = false;
 };
@@ -22,12 +46,12 @@ struct Symbol {
 struct Statement {
     std::string guard;              // "", "%p1" or "!%p1"
     std::string op;
-    std::vector<std::string> args;
+    Vec<std::string> args;
 };
 
 struct BasicBlock {
     std::string label;
-    std::vector<Statement> code;
+    Vec<Statement> code;
     std::string cond;               // GLSL-less guard of the terminating branch, empty if unconditional
     int succTrue = -1;              // branch target
     int succFalse = -1;             // fallthrough
@@ -36,8 +60,8 @@ struct BasicBlock {
 
 struct PtxEntry {
     std::string name;
-    std::vector<std::pair<std::string, int>> params;    // name, size
-    std::vector<BasicBlock> blocks;
+    Vec<std::pair<std::string, int>> params;    // name, size
+    Vec<BasicBlock> blocks;
     uint32_t depotSize = 0;
 };
 
@@ -53,7 +77,7 @@ struct ProgramInfo {
     std::shared_ptr<PtxModule> mod;
     const PtxEntry* entry = nullptr;
     struct VarSlot { std::string name; SymKind kind; uint32_t word; uint32_t words; };
-    std::vector<VarSlot> slots;
+    Vec<VarSlot> slots;
     uint32_t recordWords = 0;
     int payloadWords = 0;
     static std::shared_ptr<ProgramInfo> create(std::shared_ptr<PtxModule> mod, const std::string& entry);
@@ -64,14 +88,14 @@ struct HitKind {
     bool triangles = true;
     ProgramRef attrib;              // triangles only, may be null
     ProgramRef isect;               // custom primitives only
-    std::vector<ProgramRef> anyHit;     // per ray type
-    std::vector<ProgramRef> closestHit; // per ray type
+    Vec<ProgramRef> anyHit;     // per ray type
+    Vec<ProgramRef> closestHit; // per ray type
 };
 
 struct LinkInput {
     ProgramRef raygen;
-    std::vector<ProgramRef> miss;
-    std::vector<HitKind> kinds;
+    Vec<ProgramRef> miss;
+    Vec<HitKind> kinds;
     ProgramRef bbox;                // if set, generate a bounding box shader instead
     bool floatControls = false;
 };

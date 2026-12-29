@@ -5,7 +5,6 @@
 #include <sstream>
 
 using std::string;
-using std::vector;
 
 static void fail(const string& s) {
     throw std::runtime_error(s);
@@ -24,8 +23,8 @@ static bool startsWith(const string& s, const char* p) {
     return s.compare(0, strlen(p), p) == 0;
 }
 
-static vector<string> splitArgs(const string& s) {
-    vector<string> out;
+static Vec<string> splitArgs(const string& s) {
+    Vec<string> out;
     int depth = 0;
     string cur;
     for (char c : s) {
@@ -49,8 +48,8 @@ static vector<string> splitArgs(const string& s) {
     return out;
 }
 
-static vector<string> splitDots(const string& s) {
-    vector<string> out;
+static Vec<string> splitDots(const string& s) {
+    Vec<string> out;
     size_t p = 0;
     while (true) {
         size_t q = s.find('.', p);
@@ -84,7 +83,7 @@ static int typeSize(const string& t) {
     return 0;
 }
 
-static void parseGlobal(PtxModule& m, const string& st, std::map<string, vector<uint8_t>>& semantics, std::set<string>& typeinfos) {
+static void parseGlobal(PtxModule& m, const string& st, std::map<string, Vec<uint8_t>>& semantics, std::set<string>& typeinfos) {
     // .global .align 4 .b8 name[12] = {..}   |  .global .texref name
     std::istringstream is(st);
     string tok, type, name;
@@ -113,6 +112,9 @@ static void parseGlobal(PtxModule& m, const string& st, std::map<string, vector<
         name = name.substr(0, br);
     }
     s.name = name;
+    if (count > 65536) {
+        fail("array size out of range: " + name);
+    }
     s.size = texref ? 4 : count * typeSize(type);
     size_t eq = rest.find('=');
     if (eq != string::npos) {
@@ -164,10 +166,10 @@ static void parseGlobal(PtxModule& m, const string& st, std::map<string, vector<
 }
 
 static void parseBody(PtxEntry& e, const string& body) {
-    vector<BasicBlock> blocks(1);
+    Vec<BasicBlock> blocks(1);
     std::map<string, int> labels;
-    vector<std::pair<string, string>> pending;     // per block: target label
-    vector<string> targets(1);
+    Vec<std::pair<string, string>> pending;     // per block: target label
+    Vec<string> targets(1);
     bool terminated = false;
     auto newBlock = [&]() {
         blocks.emplace_back();
@@ -216,7 +218,11 @@ static void parseBody(PtxEntry& e, const string& body) {
         }
         if (startsWith(st, ".local")) {
             size_t b = st.find('[');
-            e.depotSize = (uint32_t)strtoul(st.c_str() + b + 1, nullptr, 10);
+            unsigned long n = b == string::npos ? 0 : strtoul(st.c_str() + b + 1, nullptr, 10);
+            if (n > 65536) {
+                fail("stack size out of range in " + e.name);
+            }
+            e.depotSize = (uint32_t)n;
             continue;
         }
         if (terminated) {
@@ -286,24 +292,30 @@ std::shared_ptr<PtxModule> PtxModule::parse(const string& file, const string& te
             text += textIn[i++];
         }
     }
-    std::map<string, vector<uint8_t>> semantics;
+    std::map<string, Vec<uint8_t>> semantics;
     std::set<string> typeinfos;
     size_t p = 0;
+    auto need = [&](size_t at) {
+        if (at == string::npos) {
+            fail(file + " is damaged or incomplete");
+        }
+        return at;
+    };
     while (p < text.size()) {
         p = text.find_first_not_of(" \t\r\n", p);
         if (p == string::npos) {
             break;
         }
         if (text.compare(p, 7, ".global") == 0 || text.compare(p, 6, ".const") == 0) {
-            size_t q = text.find(';', p);
+            size_t q = need(text.find(';', p));
             parseGlobal(*m, text.substr(p, q - p), semantics, typeinfos);
             p = q + 1;
         } else if (text.compare(p, 8, ".visible") == 0 || text.compare(p, 6, ".entry") == 0 || text.compare(p, 5, ".func") == 0) {
-            size_t lp = text.find('(', p);
+            size_t lp = need(text.find('(', p));
             string head = trim(text.substr(p, lp - p));
             PtxEntry e;
             e.name = head.substr(head.find_last_of(" \t") + 1);
-            size_t rp = text.find(')', lp);
+            size_t rp = need(text.find(')', lp));
             for (auto& a : splitArgs(text.substr(lp + 1, rp - lp - 1))) {
                 std::istringstream is(a);
                 string t, type, last;
@@ -315,7 +327,7 @@ std::shared_ptr<PtxModule> PtxModule::parse(const string& file, const string& te
                 }
                 e.params.push_back({last, typeSize(type)});
             }
-            size_t lb = text.find('{', rp);
+            size_t lb = need(text.find('{', rp));
             int depth = 0;
             size_t q = lb;
             for (; q < text.size(); q++) {
@@ -325,6 +337,7 @@ std::shared_ptr<PtxModule> PtxModule::parse(const string& file, const string& te
                     break;
                 }
             }
+            need(q < text.size() ? q : string::npos);
             parseBody(e, text.substr(lb + 1, q - lb - 1));
             m->entries[e.name] = std::move(e);
             p = q + 1;
@@ -443,20 +456,20 @@ struct Node {
     enum Type { Text, If, Block, Loop, Exit, Ret } type;
     string text;                    // Text; condition for If
     int label = -1;                 // Block/Loop/Exit
-    vector<Node> a, b;
+    Vec<Node> a, b;
 };
 
 // Dominator tree based translation of a reducible CFG into structured code
 // (N. Ramsey, "Beyond Relooper", ICFP 2022).
 struct Structurizer {
-    const vector<BasicBlock>& bb;
-    const vector<string>& code;
+    const Vec<BasicBlock>& bb;
+    const Vec<string>& code;
     std::function<string(const string&)> condText;
-    vector<vector<int>> succ, pred, domKids;
-    vector<int> rpo, rpoNum, idom;
-    vector<char> isHeader, isMerge;
+    Vec<Vec<int>> succ, pred, domKids;
+    Vec<int> rpo, rpoNum, idom;
+    Vec<char> isHeader, isMerge;
 
-    Structurizer(const vector<BasicBlock>& b, const vector<string>& c, std::function<string(const string&)> ct) : bb(b), code(c), condText(ct) {
+    Structurizer(const Vec<BasicBlock>& b, const Vec<string>& c, std::function<string(const string&)> ct) : bb(b), code(c), condText(ct) {
         int n = (int)bb.size();
         succ.resize(n);
         pred.resize(n);
@@ -476,9 +489,9 @@ struct Structurizer {
                 succ[i].push_back(bb[i].succFalse);
             }
         }
-        vector<char> seen(n, 0);
-        vector<int> post;
-        vector<std::pair<int, size_t>> st;
+        Vec<char> seen(n, 0);
+        Vec<int> post;
+        Vec<std::pair<int, size_t>> st;
         st.push_back({0, 0});
         seen[0] = 1;
         while (!st.empty()) {
@@ -562,7 +575,7 @@ struct Structurizer {
         return a == b;
     }
 
-    vector<Node> branch(int from, int to) {
+    Vec<Node> branch(int from, int to) {
         if (rpoNum[to] <= rpoNum[from] || isMerge[to]) {
             Node n{Node::Exit};
             n.label = rpoNum[to] <= rpoNum[from] ? -2 - to : to;    // negative: back edge
@@ -571,19 +584,19 @@ struct Structurizer {
         return tree(to);
     }
 
-    vector<Node> within(int x, const vector<int>& kids, size_t k) {
+    Vec<Node> within(int x, const Vec<int>& kids, size_t k) {
         if (k < kids.size()) {
             Node blk{Node::Block};
             blk.label = kids[k];
             blk.a = within(x, kids, k + 1);
-            vector<Node> out;
+            Vec<Node> out;
             out.push_back(std::move(blk));
             for (auto& n : tree(kids[k])) {
                 out.push_back(std::move(n));
             }
             return out;
         }
-        vector<Node> out;
+        Vec<Node> out;
         if (!code[x].empty()) {
             Node t{Node::Text};
             t.text = code[x];
@@ -605,22 +618,22 @@ struct Structurizer {
         return out;
     }
 
-    vector<Node> tree(int x) {
-        vector<int> kids;
+    Vec<Node> tree(int x) {
+        Vec<int> kids;
         for (int k : domKids[x]) {
             if (isMerge[k]) {
                 kids.push_back(k);
             }
         }
         std::sort(kids.begin(), kids.end(), [&](int a, int b) { return rpoNum[a] > rpoNum[b]; });
-        vector<Node> body = within(x, kids, 0);
+        Vec<Node> body = within(x, kids, 0);
         if (!isHeader[x]) {
             return body;
         }
         Node l{Node::Loop};
         l.label = -2 - x;
         l.a = std::move(body);
-        vector<Node> out;
+        Vec<Node> out;
         out.push_back(std::move(l));
         return out;
     }
@@ -634,7 +647,7 @@ struct Structurizer {
     std::set<int> wrapped;
     bool again = false;
     bool usesBrk = false;
-    vector<Construct> stack;
+    Vec<Construct> stack;
     std::map<int, size_t> entryDepth;
     static const int kNone = 0x7fffffff;
 
@@ -666,7 +679,7 @@ struct Structurizer {
         return "brk=" + brkId(y) + ";break;\n";
     }
 
-    string emit(const vector<Node>& l, int next) {
+    string emit(const Vec<Node>& l, int next) {
         string o;
         for (size_t i = 0; i < l.size(); i++) {
             const Node& n = l[i];
@@ -724,7 +737,7 @@ struct Structurizer {
     }
 
     string run() {
-        vector<Node> t = tree(0);
+        Vec<Node> t = tree(0);
         string o;
         do {
             again = false;
@@ -889,7 +902,7 @@ struct Translator {
         base = s;
     }
 
-    static vector<string> vec(const string& a) {
+    static Vec<string> vec(const string& a) {
         if (!a.empty() && (a[0] == '{' || a[0] == '(')) {
             return splitArgs(a.substr(1, a.size() - 2));
         }
@@ -1058,7 +1071,7 @@ struct Translator {
     }
 
     string load(const Statement& s) {
-        vector<string> d = splitDots(s.op);
+        Vec<string> d = splitDots(s.op);
         int n = 1;
         for (auto& x : d) {
             if (x == "v2") {
@@ -1072,7 +1085,7 @@ struct Translator {
         string base;
         long long off;
         splitAddr(s.args[1], base, off);
-        vector<string> dst = vec(s.args[0]);
+        Vec<string> dst = vec(s.args[0]);
         if ((int)dst.size() != n) {
             fail("load width");
         }
@@ -1122,7 +1135,7 @@ struct Translator {
     }
 
     string store(const Statement& s) {
-        vector<string> d = splitDots(s.op);
+        Vec<string> d = splitDots(s.op);
         int n = 1;
         for (auto& x : d) {
             if (x == "v2") {
@@ -1139,7 +1152,7 @@ struct Translator {
         string base;
         long long off;
         splitAddr(s.args[0], base, off);
-        vector<string> src = vec(s.args[1]);
+        Vec<string> src = vec(s.args[1]);
         string o;
         for (int i = 0; i < n; i++) {
             long long at = off + (long long)i * sz;
@@ -1176,14 +1189,14 @@ struct Translator {
     }
 
     string call(const Statement& s) {
-        vector<string> ret;
+        Vec<string> ret;
         size_t k = 0;
         if (!s.args.empty() && s.args[0][0] == '(') {
             ret = vec(s.args[0]);
             k = 1;
         }
         string f = s.args[k];
-        vector<string> a;
+        Vec<string> a;
         if (k + 1 < s.args.size()) {
             a = vec(s.args[k + 1]);
         }
@@ -1326,10 +1339,10 @@ struct Translator {
     }
 
     string alu(const Statement& s) {
-        vector<string> d = splitDots(s.op);
+        Vec<string> d = splitDots(s.op);
         const string& op = d[0];
         const string& t = d.back();
-        const vector<string>& a = s.args;
+        const Vec<string>& a = s.args;
         bool f32 = t == "f32";
         bool is64 = typeSize(t) == 8;
         bool is16 = typeSize(t) == 2;
@@ -1559,9 +1572,9 @@ struct Translator {
             }
         }
         if (op == "tex" && s.op == "tex.2d.v4.f32.f32") {
-            vector<string> q = splitArgs(stripBrackets(a[1]));
-            vector<string> uv = vec(q[1]);
-            vector<string> ret = vec(a[0]);
+            Vec<string> q = splitArgs(stripBrackets(a[1]));
+            Vec<string> uv = vec(q[1]);
+            Vec<string> ret = vec(a[0]);
             string o = "{vec4 q=tex2(V.v[" + cx.varBase + "+" + itos(slotWord.at(q[0])) + "u],vec2(" + rd(uv[0], 'f') + "," + rd(uv[1], 'f') + "),0.0);";
             const char* cc = "xyzw";
             for (int i = 0; i < 4; i++) {
@@ -1575,7 +1588,7 @@ struct Translator {
 
     string translate() {
         analyse();
-        vector<string> code;
+        Vec<string> code;
         for (auto& b : e.blocks) {
             string o;
             for (auto& s : b.code) {
@@ -1683,7 +1696,7 @@ struct Linker {
     LinkOutput out;
     string fns, protos;
     std::set<string> done;
-    vector<std::pair<int, int>> traceQueue;         // depth, ray type
+    Vec<std::pair<int, int>> traceQueue;         // depth, ray type
     std::set<std::pair<int, int>> traceSeen;
     std::set<ProgramInfo*> all;
     int rayTypes = 1;
@@ -1696,7 +1709,7 @@ struct Linker {
         }
     }
 
-    static ProgramRef at(const vector<ProgramRef>& v, int i) {
+    static ProgramRef at(const Vec<ProgramRef>& v, int i) {
         return i < (int)v.size() ? v[i] : nullptr;
     }
 
@@ -1741,8 +1754,8 @@ struct Linker {
 
     // switch over the hit kinds; body(k) returns code, empty if nothing to do
     string perKind(bool triangles, std::function<string(int)> body) {
-        vector<string> parts(in.kinds.size());
-        std::map<string, vector<int>> groups;
+        Vec<string> parts(in.kinds.size());
+        std::map<string, Vec<int>> groups;
         for (size_t k = 0; k < in.kinds.size(); k++) {
             if (in.kinds[k].triangles == triangles) {
                 groups[body((int)k)].push_back((int)k);

@@ -12,31 +12,45 @@ VK_INST_FUNCS(X)
 static PFN_vkGetInstanceProcAddr vkGetInstanceProcAddrP;
 static VkInstance gInstance;
 
-std::string cacheDir() {
-    static std::string dir;
-    if (dir.empty()) {
-        char b[MAX_PATH] = {};
-        DWORD n = GetEnvironmentVariableA("BAKERYVK_CACHE", b, MAX_PATH);
-        if (n && n < MAX_PATH) {
-            dir = b;
-        } else {
-            n = GetEnvironmentVariableA("LOCALAPPDATA", b, MAX_PATH);
-            dir = n && n < MAX_PATH ? std::string(b) + "\\BakeryVulkan" : ".";
+static std::wstring envPath(const wchar_t* name) {
+    wchar_t b[MAX_PATH] = {};
+    DWORD n = GetEnvironmentVariableW(name, b, MAX_PATH);
+    return n && n < MAX_PATH ? std::wstring(b) : std::wstring();
+}
+
+// Empty if there is no private folder to use. The caches and the log are skipped then: the current directory
+// is Bakery's own folder and must not be used as a replacement.
+const std::wstring& cacheDir() {
+    static const std::wstring dir = []() {
+        std::wstring d = envPath(L"BAKERYVK_CACHE");
+        if (d.empty()) {
+            d = envPath(L"LOCALAPPDATA");
+            if (!d.empty()) {
+                d += L"\\BakeryVulkan";
+            }
         }
-        CreateDirectoryA(dir.c_str(), nullptr);
-    }
+        if (!d.empty() && !CreateDirectoryW(d.c_str(), nullptr) && GetLastError() != ERROR_ALREADY_EXISTS) {
+            d.clear();
+        }
+        return d;
+    }();
     return dir;
 }
 
 void logf(const char* fmt, ...) {
-    static HANDLE h = INVALID_HANDLE_VALUE;
-    if (h == INVALID_HANDLE_VALUE) {
-        std::string p = cacheDir() + "\\log.txt";
-        WIN32_FILE_ATTRIBUTE_DATA fa;
-        if (GetFileAttributesExA(p.c_str(), GetFileExInfoStandard, &fa) && fa.nFileSizeLow > 4000000) {
-            MoveFileExA(p.c_str(), (cacheDir() + "\\log.old.txt").c_str(), MOVEFILE_REPLACE_EXISTING);
+    static const HANDLE h = []() {
+        if (cacheDir().empty()) {
+            return INVALID_HANDLE_VALUE;
         }
-        h = CreateFileA(p.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_ALWAYS, 0, nullptr);
+        std::wstring p = cacheDir() + L"\\log.txt";
+        WIN32_FILE_ATTRIBUTE_DATA fa;
+        if (GetFileAttributesExW(p.c_str(), GetFileExInfoStandard, &fa) && (fa.nFileSizeHigh || fa.nFileSizeLow > 4000000)) {
+            MoveFileExW(p.c_str(), (cacheDir() + L"\\log.old.txt").c_str(), MOVEFILE_REPLACE_EXISTING);
+        }
+        return CreateFileW(p.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_ALWAYS, 0, nullptr);
+    }();
+    if (h == INVALID_HANDLE_VALUE) {
+        return;
     }
     char b[4096];
     int n = snprintf(b, 32, "[%lu] ", (unsigned long)GetCurrentProcessId());
@@ -44,10 +58,77 @@ void logf(const char* fmt, ...) {
     va_start(va, fmt);
     int m = vsnprintf(b + n, sizeof(b) - n - 2, fmt, va);
     va_end(va);
-    n = std::min<int>(n + std::max(m, 0), (int)sizeof(b) - 2);
+    n = std::min<int>(n + std::max(m, 0), (int)sizeof(b) - 3);
     b[n++] = '\n';
     DWORD w;
     WriteFile(h, b, n, &w, nullptr);
+}
+
+// ---- cache files: a header with a checksum, so that a damaged or cut-off file is never handed to the driver
+struct CacheHeader {
+    char magic[8];
+    uint64_t key, size, sum;
+};
+static const char kMagic[8] = {'B', 'V', 'K', 'C', 'A', 'C', 'H', '2'};
+static const size_t kMaxCacheFile = 256u << 20;
+
+uint64_t hash64(const void* p, size_t n, uint64_t h) {
+    const uint8_t* b = (const uint8_t*)p;
+    for (size_t i = 0; i < n; i++) {
+        h = (h ^ b[i]) * 1099511628211ull;
+    }
+    return h;
+}
+
+std::vector<char> readCache(const std::wstring& name, uint64_t key) {
+    std::vector<char> out;
+    if (cacheDir().empty()) {
+        return out;
+    }
+    FILE* f = _wfopen((cacheDir() + L"\\" + name).c_str(), L"rb");
+    if (!f) {
+        return out;
+    }
+    CacheHeader h;
+    char extra;
+    bool ok = fread(&h, sizeof(h), 1, f) == 1 && !memcmp(h.magic, kMagic, 8) && h.key == key && h.size && h.size <= kMaxCacheFile;
+    if (ok) {
+        // read in pieces, so that a wrong size in the header cannot reserve much more memory than the file has data
+        while (ok && out.size() < h.size) {
+            size_t at = out.size(), n = std::min<size_t>(h.size - at, 1 << 20);
+            out.resize(at + n);
+            ok = fread(out.data() + at, 1, n, f) == n;
+        }
+        ok = ok && fread(&extra, 1, 1, f) == 0 && hash64(out.data(), out.size()) == h.sum;
+    }
+    fclose(f);
+    if (!ok) {
+        logf("ignoring the damaged or outdated cache file %ls", name.c_str());
+        out.clear();
+    }
+    return out;
+}
+
+void writeCache(const std::wstring& name, uint64_t key, const void* data, size_t size) {
+    if (cacheDir().empty() || !size || size > kMaxCacheFile) {
+        return;
+    }
+    // several bake processes can run at once, so write aside and swap in
+    std::wstring dst = cacheDir() + L"\\" + name, tmp = dst + L"." + std::to_wstring(GetCurrentProcessId());
+    FILE* f = _wfopen(tmp.c_str(), L"wb");
+    if (!f) {
+        return;
+    }
+    CacheHeader h;
+    memcpy(h.magic, kMagic, 8);
+    h.key = key;
+    h.size = size;
+    h.sum = hash64(data, size);
+    bool ok = fwrite(&h, sizeof(h), 1, f) == 1 && fwrite(data, 1, size, f) == size;
+    ok = fclose(f) == 0 && ok;
+    if (!ok || !MoveFileExW(tmp.c_str(), dst.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+        DeleteFileW(tmp.c_str());
+    }
 }
 
 void vkCheck(VkResult r, const char* what) {
@@ -85,13 +166,19 @@ std::vector<GpuDeviceInfo>& Gpu::devices() {
         return list;
     }
     done = true;
-    HMODULE lib = LoadLibraryA("vulkan-1.dll");
+    // Only from Windows' own folder. A bare name would also search Bakery's folder and the current directory,
+    // where another file with this name could be loaded instead.
+    HMODULE lib = LoadLibraryExW(L"vulkan-1.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (!lib) {
-        logf("vulkan-1.dll not found: the graphics driver has no Vulkan support installed");
+        logf("vulkan-1.dll could not be loaded from the Windows system folder (error %lu): the graphics driver has no Vulkan support installed", (unsigned long)GetLastError());
         return list;
     }
     vkGetInstanceProcAddrP = (PFN_vkGetInstanceProcAddr)(void*)GetProcAddress(lib, "vkGetInstanceProcAddr");
-    auto create = (PFN_vkCreateInstance)vkGetInstanceProcAddrP(nullptr, "vkCreateInstance");
+    auto create = vkGetInstanceProcAddrP ? (PFN_vkCreateInstance)vkGetInstanceProcAddrP(nullptr, "vkCreateInstance") : nullptr;
+    if (!create) {
+        logf("vulkan-1.dll is not a working Vulkan loader");
+        return list;
+    }
     VkApplicationInfo ai{VK_STRUCTURE_TYPE_APPLICATION_INFO};
     ai.pApplicationName = "BakeryVulkan";
     ai.apiVersion = VK_API_VERSION_1_2;
@@ -102,7 +189,7 @@ std::vector<GpuDeviceInfo>& Gpu::devices() {
         logf("vkCreateInstance failed: %d", (int)r);
         return list;
     }
-#define X(n) n = (PFN_##n)vkGetInstanceProcAddrP(gInstance, #n);
+#define X(n) n = (PFN_##n)vkGetInstanceProcAddrP(gInstance, #n); if (!n) { logf("missing Vulkan function " #n); return list; }
     VK_INST_FUNCS(X)
 #undef X
     uint32_t n = 0;
@@ -153,7 +240,8 @@ std::vector<GpuDeviceInfo>& Gpu::devices() {
         return rank(a) != rank(b) ? rank(a) < rank(b) : a.memory > b.memory;
     });
     char want[128] = {};
-    if (GetEnvironmentVariableA("BAKERYVK_DEVICE", want, sizeof(want))) {
+    DWORD wn = GetEnvironmentVariableA("BAKERYVK_DEVICE", want, sizeof(want));
+    if (wn && wn < sizeof(want)) {
         std::stable_partition(list.begin(), list.end(), [&](const GpuDeviceInfo& d) { return d.usable && strstr(d.name.c_str(), want); });
     }
     for (auto& d : list) {
@@ -233,17 +321,8 @@ Gpu::Gpu(const GpuDeviceInfo& d) : info(d) {
     vkCheck(vkAllocateCommandBuffers(dev, &ai, &cmd), "vkAllocateCommandBuffers");
     VkFenceCreateInfo fi{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
     vkCheck(vkCreateFence(dev, &fi, nullptr, &fence), "vkCreateFence");
-    std::vector<char> blob;
-    if (FILE* fp = fopen((cacheDir() + "\\pipelines.bin").c_str(), "rb")) {
-        fseek(fp, 0, SEEK_END);
-        long n = ftell(fp);
-        fseek(fp, 0, SEEK_SET);
-        blob.resize(n > 0 ? n : 0);
-        if (n > 0 && fread(blob.data(), 1, n, fp) != (size_t)n) {
-            blob.clear();
-        }
-        fclose(fp);
-    }
+    pcacheKey = hash64(p2.properties.pipelineCacheUUID, VK_UUID_SIZE, hash64(&p2.properties.driverVersion, 4));
+    std::vector<char> blob = readCache(L"pipelines2.bin", pcacheKey);
     VkPipelineCacheCreateInfo pc{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
     pc.initialDataSize = blob.size();
     pc.pInitialData = blob.data();
@@ -269,15 +348,7 @@ void Gpu::savePipelineCache() {
     if (vkGetPipelineCacheData(dev, pcache, &n, b.data()) != VK_SUCCESS) {
         return;
     }
-    // several bake processes can run at once, so write aside and swap in
-    std::string dst = cacheDir() + "\\pipelines.bin", tmp = dst + "." + std::to_string(GetCurrentProcessId());
-    if (FILE* fp = fopen(tmp.c_str(), "wb")) {
-        bool ok = fwrite(b.data(), 1, n, fp) == n;
-        fclose(fp);
-        if (!ok || !MoveFileExA(tmp.c_str(), dst.c_str(), MOVEFILE_REPLACE_EXISTING)) {
-            DeleteFileA(tmp.c_str());
-        }
-    }
+    writeCache(L"pipelines2.bin", pcacheKey, b.data(), n);
 }
 
 Gpu::~Gpu() {
