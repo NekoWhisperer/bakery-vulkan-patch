@@ -8,11 +8,12 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <fstream>
 #include <set>
 #include <sstream>
 
-static const char* kVersion = "0.3.0";
+static const char* kVersion = "0.4.0";
 typedef size_t RTsize;
 enum RTresult {
     RT_SUCCESS = 0, RT_ERROR_INVALID_CONTEXT = 0x500, RT_ERROR_INVALID_VALUE = 0x501, RT_ERROR_MEMORY_ALLOCATION_FAILED = 0x502,
@@ -188,6 +189,7 @@ struct Scene {
 };
 
 struct Ctx : Obj {
+    const Priority& priority;
     Gpu gpu;
     std::vector<std::unique_ptr<Obj>> objs;
     VarMap vars;
@@ -209,7 +211,7 @@ struct Ctx : Obj {
     uint64_t launches = 0;
     uint32_t partSize = 500000;    // triangles in one ray tracing structure
 
-    explicit Ctx(const GpuDeviceInfo& d) : Obj(T_CONTEXT, nullptr), gpu(d) {
+    explicit Ctx(const GpuDeviceInfo& d) : Obj(T_CONTEXT, nullptr), priority(bakeryPriority()), gpu(d, priority.low) {
         ctx = this;
         char b[16];
         if (GetEnvironmentVariableA("BAKERYVK_PART", b, sizeof(b)) - 1u < sizeof(b) - 1) {      // for tests
@@ -648,7 +650,9 @@ struct Ctx : Obj {
 
     Pipeline* getPipeline(const LinkInput& in) {
         // ProgramInfo objects are unique per (file, entry) and live as long as the context
+        // a stream hides running out of memory unless it is told not to, and then text is cut off
         std::ostringstream k;
+        k.exceptions(std::ios::badbit);
         k << in.raygen.get() << '|' << in.bbox.get();
         for (auto& m : in.miss) {
             k << ",m" << m.get();
@@ -1042,9 +1046,30 @@ struct Ctx : Obj {
     }
 
     void dispatch(Pipeline* p, uint32_t w, uint32_t h, uint32_t extra) {
+        try {
+            dispatchPieces(p, w, h, extra);
+        } catch (...) {
+            vkDeviceWaitIdle(gpu.dev);      // the caller may free what other pieces still use
+            throw;
+        }
+    }
+
+    // Costs vary a lot between pieces, so react to slow ones at once and to fast ones gradually.
+    void measure(Pipeline* p, int slot) {
+        double px = gpu.slots[slot].pixels, ms = gpu.wait(slot);
+        // the first pixels can be unusually cheap, so the size grows in steps
+        p->maxPixels = std::min(std::max(p->maxPixels, px * 8), 1e9);
+        // very short ones mostly measure the submission itself
+        double per = std::max(ms - 0.2, 0.001) / px;
+        p->msPerPixel = per > p->msPerPixel ? per : p->msPerPixel * 0.5 + per * 0.5;
+    }
+
+    void dispatchPieces(Pipeline* p, uint32_t w, uint32_t h, uint32_t extra) {
         // The desktop and other programs only get the GPU between submissions, and Windows resets the driver when one
-        // runs for about two seconds. So launches are cut into tiles of about one frame, sized by the measured speed.
-        const double kTarget = 16;
+        // runs for about two seconds. So launches are cut into tiles of a length that
+        // depends on Bakery's priority setting, sized by the measured speed.
+        const double kTarget = priority.pieceMs;
+        std::deque<int> flying;
         uint32_t x = 0, y = 0, rowH = 0;
         uint64_t total = (uint64_t)w * h;
         while (total && y < h) {
@@ -1071,21 +1096,21 @@ struct Ctx : Obj {
             vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeLayout, 0, 1, &set, 0, nullptr);
             vkCmdPushConstants(cmd, pipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 20, pc);
             vkCmdDispatch(cmd, tw / 8, th / 8, 1);
-            double t0 = nowMs();
-            gpu.submit();
-            double ms = nowMs() - t0;
-            double px = (double)std::min(tw, w - x) * std::min(th, h - y);
-            // costs vary a lot between tiles, so react to slow ones at once and to fast ones gradually
-            // the first pixels can be unusually cheap, so the size grows in steps
-            p->maxPixels = std::min(std::max(p->maxPixels, px * 8), 1e9);
-            // very short ones mostly measure the submission itself
-            double per = std::max(ms - 0.2, 0.001) / px;
-            p->msPerPixel = per > p->msPerPixel ? per : p->msPerPixel * 0.5 + per * 0.5;
+            flying.push_back(gpu.current);
+            gpu.slots[gpu.current].pixels = (double)std::min(tw, w - x) * std::min(th, h - y);
+            gpu.send();
+            if (flying.size() >= (size_t)priority.inFlight) {
+                measure(p, flying.front());
+                flying.pop_front();
+            }
             x += tw;
             if (x >= w) {
                 x = 0;
                 y += rowH;
             }
+        }
+        for (int slot : flying) {
+            measure(p, slot);
         }
     }
 
@@ -1147,6 +1172,7 @@ struct Ctx : Obj {
                 }
                 Material* m = gi->mats.empty() ? nullptr : gi->mats[0];
                 std::ostringstream key;
+                key.exceptions(std::ios::badbit);
                 key << k.triangles << k.attrib.get() << k.isect.get();
                 for (uint32_t r = 0; r < rts; r++) {
                     k.anyHit.push_back(m ? ref(m->ah, r) : nullptr);
@@ -1296,8 +1322,8 @@ API rtContextDestroy(Ctx* c) {
     NEED(c);
     TR("rtContextDestroy after %llu launches", (unsigned long long)c->launches);
     if (c->launches) {
-        logf("%.1f s: %llu launches, %.1f s of GPU work in %llu submissions (longest %.0f ms%s), including %.1f s for the scene; %.1f s preparing shaders", (::nowMs() - c->startMs) / 1000,
-             (unsigned long long)c->launches, c->gpu.gpuMs / 1000, (unsigned long long)c->gpu.submissions, c->gpu.longestMs, c->gpu.lowPriority ? ", low priority" : "", c->sceneMs / 1000, c->shaderMs / 1000);
+        logf("%.1f s: %llu launches, %.1f s of GPU work in %llu submissions (longest %.0f ms, %s priority%s), including %.1f s for the scene; %.1f s preparing shaders", (::nowMs() - c->startMs) / 1000,
+             (unsigned long long)c->launches, c->gpu.gpuMs / 1000, (unsigned long long)c->gpu.submissions, c->gpu.longestMs, c->priority.name, c->gpu.lowPriority ? ", desktop first" : "", c->sceneMs / 1000, c->shaderMs / 1000);
     }
     delete c;
     return RT_SUCCESS;
@@ -1526,10 +1552,12 @@ API rtProgramCreateFromPTXFile(Ctx* c, const char* file, const char* entry, Prog
                 if (!f || f.tellg() > 16 * 1024 * 1024) {
                     return failure(c, "rtProgramCreateFromPTXFile", std::string("not a program file: ") + file, RT_ERROR_INVALID_SOURCE);
                 }
+                std::string text((size_t)f.tellg(), 0);
                 f.seekg(0);
-                std::stringstream ss;
-                ss << f.rdbuf();
-                mod = PtxModule::parse(file, ss.str());
+                if (!f.read(&text[0], (std::streamsize)text.size())) {
+                    return failure(c, "rtProgramCreateFromPTXFile", std::string("cannot read ") + file, RT_ERROR_FILE_NOT_FOUND);
+                }
+                mod = PtxModule::parse(file, text);
             }
             info = ProgramInfo::create(mod, entry);
             if (!info) {

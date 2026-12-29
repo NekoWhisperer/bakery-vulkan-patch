@@ -13,6 +13,7 @@
 #include <malloc.h>
 #include <atomic>
 #include <cmath>
+#include <execinfo.h>
 #include <map>
 #include <new>
 #include <random>
@@ -24,12 +25,15 @@ static std::atomic<long> gNewLeft{-1}, gNewCount{0};
 static thread_local bool gArmed;       // only on the thread that calls the DLL, not on those of the test GPU driver
 // The driver's own C++ code also ends up here. An exception from there would pass through the C code of the Vulkan
 // loader and leave it locked, so only calls from this program count (libstdc++ is linked in for that reason).
+static void* gThrown[40];             // where the last failure was injected
+static int gThrownFrames;
 extern "C" char __executable_start, etext;
 void* operator new(size_t n) {
     char* caller = (char*)__builtin_return_address(0);
     if (gArmed && caller >= &__executable_start && caller < &etext) {
         gNewCount++;
         if (gNewLeft >= 0 && gNewLeft-- == 0) {
+            gThrownFrames = backtrace(gThrown, 40);
             throw std::bad_alloc();
         }
     }
@@ -87,7 +91,17 @@ static void dead(const char* t, uint64_t h) {
 template <class F> static F real(const char* n) {
     return (F)(gDev ? realGdpa(gDev, n) : nullptr);
 }
-#define REAL(n) static auto r = real<PFN_##n>(#n)
+// The bookkeeping of the test must not fail
+struct Quiet {
+    bool was = gArmed;
+    Quiet() {
+        gArmed = false;
+    }
+    ~Quiet() {
+        gArmed = was;
+    }
+};
+#define REAL(n) Quiet quiet; static auto r = real<PFN_##n>(#n)
 
 #define CREATE(fn, Info, T) \
     static VKAPI_ATTR VkResult VKAPI_CALL w_##fn(VkDevice d, const Info* i, const VkAllocationCallbacks* a, T* o) { \
@@ -551,6 +565,10 @@ static uint64_t scenario(bool custom) {
     memSize.clear();
     if (gGood && !gErrors && h != gGood) {
         PROBLEM("a failure of %s gives a wrong picture and no error", gFailed.empty() ? "a memory allocation" : gFailed.c_str());
+        fflush(stdout);
+        if (gFailed.empty()) {
+            backtrace_symbols_fd(gThrown, gThrownFrames, 1);
+        }
     }
     return h;
 }

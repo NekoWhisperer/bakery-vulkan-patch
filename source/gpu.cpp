@@ -255,7 +255,7 @@ std::vector<GpuDeviceInfo>& Gpu::devices() {
 }
 
 // Goes through the empty constructor, so that the destructor also runs when an error ends this one early.
-Gpu::Gpu(const GpuDeviceInfo& d) : Gpu() {
+Gpu::Gpu(const GpuDeviceInfo& d, bool wantLowPriority) : Gpu() {
     info = d;
     uint32_t qn = 0;
     vkGetPhysicalDeviceQueueFamilyProperties(d.phys, &qn, nullptr);
@@ -294,7 +294,7 @@ Gpu::Gpu(const GpuDeviceInfo& d) : Gpu() {
             memoryBudget = true;
             ext.push_back("VK_EXT_memory_budget");
         }
-        if (!strcmp(e.extensionName, "VK_EXT_global_priority")) {
+        if (wantLowPriority && !strcmp(e.extensionName, "VK_EXT_global_priority")) {
             lowPriority = true;
         }
     }
@@ -351,10 +351,14 @@ Gpu::Gpu(const GpuDeviceInfo& d) : Gpu() {
     VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
     ai.commandPool = pool;
     ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-    ai.commandBufferCount = 1;
-    vkCheck(vkAllocateCommandBuffers(dev, &ai, &cmd), "vkAllocateCommandBuffers");
+    ai.commandBufferCount = kSlots;
+    VkCommandBuffer cmds[kSlots];
+    vkCheck(vkAllocateCommandBuffers(dev, &ai, cmds), "vkAllocateCommandBuffers");
     VkFenceCreateInfo fi{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
-    vkMake(vkCreateFence, dev, fi, fence, "vkCreateFence");
+    for (int i = 0; i < kSlots; i++) {
+        slots[i].cmd = cmds[i];
+        vkMake(vkCreateFence, dev, fi, slots[i].fence, "vkCreateFence");
+    }
     pcacheKey = hash64(p2.properties.pipelineCacheUUID, VK_UUID_SIZE, hash64(&p2.properties.driverVersion, 4));
     std::vector<char> blob = readCache(L"pipelines2.bin", pcacheKey);
     VkPipelineCacheCreateInfo pc{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
@@ -404,7 +408,9 @@ Gpu::~Gpu() {
     destroy(upBuf);
     destroy(downBuf);
     vkDestroyPipelineCache(dev, pcache, nullptr);
-    vkDestroyFence(dev, fence, nullptr);
+    for (Slot& s : slots) {
+        vkDestroyFence(dev, s.fence, nullptr);
+    }
     vkDestroyCommandPool(dev, pool, nullptr);
     for (auto& kv : blocks) {
         for (auto& b : kv.second) {
@@ -571,6 +577,10 @@ void Gpu::destroy(GpuBuffer& b) {
 VkCommandBuffer Gpu::begin() {
     VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    if (slots[current].busy) {
+        wait(current);
+    }
+    VkCommandBuffer cmd = slots[current].cmd;
     vkCheck(vkResetCommandBuffer(cmd, 0), "vkResetCommandBuffer");
     vkCheck(vkBeginCommandBuffer(cmd, &bi), "vkBeginCommandBuffer");
     if (!pending.empty()) {
@@ -601,25 +611,77 @@ double nowMs() {
     return 1000.0 * (double)t.QuadPart / (double)f.QuadPart;
 }
 
-void Gpu::submit() {
-    // Every submission is waited for, so one full barrier at the end covers ordering and host visibility.
+void Gpu::send() {
+    Slot& s = slots[current];
+    // one full barrier at the end covers the order of submissions and what the CPU reads later
     VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
     mb.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
     mb.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_HOST_READ_BIT;
-    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
-    vkCheck(vkEndCommandBuffer(cmd), "vkEndCommandBuffer");
+    vkCmdPipelineBarrier(s.cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
+    vkCheck(vkEndCommandBuffer(s.cmd), "vkEndCommandBuffer");
     VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
     si.commandBufferCount = 1;
-    si.pCommandBuffers = &cmd;
-    vkCheck(vkResetFences(dev, 1, &fence), "vkResetFences");
-    double t0 = nowMs();
-    vkCheck(vkQueueSubmit(queue, 1, &si, fence), "submitting GPU work");
-    vkCheck(vkWaitForFences(dev, 1, &fence, VK_TRUE, UINT64_MAX), "waiting for the GPU");
-    double ms = nowMs() - t0;
+    si.pCommandBuffers = &s.cmd;
+    vkCheck(vkResetFences(dev, 1, &s.fence), "vkResetFences");
+    s.t0 = nowMs();
+    vkCheck(vkQueueSubmit(queue, 1, &si, s.fence), "submitting GPU work");
+    s.busy = true;
     pending.clear();
     submissions++;
+    current = (current + 1) % kSlots;
+}
+
+double Gpu::wait(int slot) {
+    Slot& s = slots[slot];
+    if (!s.busy) {
+        return 0;
+    }
+    s.busy = false;
+    vkCheck(vkWaitForFences(dev, 1, &s.fence, VK_TRUE, UINT64_MAX), "waiting for the GPU");
+    double now = nowMs(), ms = now - std::max(s.t0, lastDone);      // it starts after the one before it
+    lastDone = now;
     gpuMs += ms;
     longestMs = std::max(longestMs, ms);
+    return ms;
+}
+
+void Gpu::waitAll() {
+    for (int i = 0; i < kSlots; i++) {
+        wait((current + i) % kSlots);       // oldest first
+    }
+}
+
+void Gpu::submit() {
+    send();
+    waitAll();
+}
+
+const Priority& bakeryPriority() {
+    static const Priority levels[] = {{"very low", true, 8, 1}, {"low", true, 16, 1}, {"high", false, 40, 2}, {"very high", false, 120, 3}};
+    char b[8];
+    DWORD n = GetEnvironmentVariableA("BAKERYVK_PRIORITY", b, sizeof(b));       // 0 to 3, for tests
+    if (n == 1 && b[0] >= '0' && b[0] <= '3') {
+        return levels[b[0] - '0'];
+    }
+    // Bakery turns its setting into a tile size, the first number in settings.bin in the scene folder. The folder
+    // is the lightmapper's second argument. The limits are the ones that Bakery's own window uses.
+    int32_t tile = 0;
+    int argc = 0;
+    if (wchar_t** argv = CommandLineToArgvW(GetCommandLineW(), &argc)) {
+        if (argc > 2) {
+            try {
+                if (FILE* f = _wfopen((std::wstring(argv[2]) + L"\\settings.bin").c_str(), L"rb")) {
+                    if (fread(&tile, 4, 1, f) != 1) {
+                        tile = 0;
+                    }
+                    fclose(f);
+                }
+            } catch (std::exception&) {
+            }
+        }
+        LocalFree(argv);
+    }
+    return levels[tile > 512 ? 3 : tile > 256 ? 2 : tile > 64 || tile <= 0 ? 1 : 0];
 }
 
 void Gpu::upload(const GpuBuffer& dst, const void* src, VkDeviceSize size, VkDeviceSize offset) {

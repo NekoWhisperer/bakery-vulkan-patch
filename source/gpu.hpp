@@ -76,13 +76,30 @@ struct GpuDeviceInfo {
     std::string why;                                    // reason if not usable
 };
 
+// What Bakery's "GPU priority" setting means here
+struct Priority {
+    const char* name;
+    bool low;               // ask the driver to run other programs first
+    double pieceMs;         // aimed length of one piece of GPU work
+    int inFlight;           // pieces handed to the GPU at once; with more than one it does not idle in between
+};
+const Priority& bakeryPriority();       // from the settings file of the running bake
+
 struct Gpu {
+    static const int kSlots = 3;
+    struct Slot {
+        VkCommandBuffer cmd = VK_NULL_HANDLE;
+        VkFence fence = VK_NULL_HANDLE;
+        bool busy = false;
+        double t0 = 0, pixels = 0;
+    };
+    Slot slots[kSlots];
+    int current = 0;                                    // the slot that is being recorded
+    double lastDone = 0;
     GpuDeviceInfo info;
     VkDevice dev = VK_NULL_HANDLE;
     VkQueue queue = VK_NULL_HANDLE;
     VkCommandPool pool = VK_NULL_HANDLE;
-    VkCommandBuffer cmd = VK_NULL_HANDLE;
-    VkFence fence = VK_NULL_HANDLE;
     VkPipelineCache pcache = VK_NULL_HANDLE;
     VkPhysicalDeviceMemoryProperties memProps{};
     uint32_t scratchAlign = 256;
@@ -107,7 +124,7 @@ struct Gpu {
 
     static std::vector<GpuDeviceInfo>& devices();       // enumerates once
     Gpu() {}
-    explicit Gpu(const GpuDeviceInfo& d);
+    Gpu(const GpuDeviceInfo& d, bool wantLowPriority);
     Gpu(const Gpu&) = delete;
     Gpu& operator=(const Gpu&) = delete;
     ~Gpu();
@@ -120,6 +137,9 @@ struct Gpu {
     void destroy(GpuBuffer& b);
     VkCommandBuffer begin();
     void submit();                                      // submits and waits
+    void send();                                        // submits only
+    double wait(int slot);                              // returns how long the GPU worked on it, in ms
+    void waitAll();
     void update(const GpuBuffer& dst, const std::vector<uint32_t>& data);     // takes effect with the next submission
     void upload(const GpuBuffer& dst, const void* src, VkDeviceSize size, VkDeviceSize offset = 0);
     void download(const GpuBuffer& src, void* dst, VkDeviceSize size, VkDeviceSize offset = 0);

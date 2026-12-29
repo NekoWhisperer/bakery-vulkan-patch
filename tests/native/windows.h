@@ -90,5 +90,13 @@ inline void QueryPerformanceFrequency(LARGE_INTEGER* t) {
 inline void QueryPerformanceCounter(LARGE_INTEGER* t) {
     t->QuadPart = std::chrono::steady_clock::now().time_since_epoch().count();
 }
+inline const wchar_t* GetCommandLineW() {
+    return L"";
+}
+inline wchar_t** CommandLineToArgvW(const wchar_t*, int*) {
+    return nullptr;
+}
+inline void LocalFree(void*) {
+}
 HMODULE LoadLibraryExW(const wchar_t* name, void*, DWORD flags);
 void* GetProcAddress(HMODULE m, const char* name);

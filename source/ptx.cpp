@@ -85,7 +85,9 @@ static int typeSize(const string& t) {
 
 static void parseGlobal(PtxModule& m, const string& st, std::map<string, Vec<uint8_t>>& semantics, std::set<string>& typeinfos) {
     // .global .align 4 .b8 name[12] = {..}   |  .global .texref name
+    // a stream hides running out of memory unless it is told not to, and then text is cut off
     std::istringstream is(st);
+    is.exceptions(std::ios::badbit);
     string tok, type, name;
     bool texref = false;
     string rest;
@@ -125,6 +127,7 @@ static void parseGlobal(PtxModule& m, const string& st, std::map<string, Vec<uin
             }
         }
         std::istringstream vs(v);
+        vs.exceptions(std::ios::badbit);
         long long x;
         int es = std::max(1, typeSize(type));
         while (vs >> x) {
@@ -318,6 +321,7 @@ std::shared_ptr<PtxModule> PtxModule::parse(const string& file, const string& te
             size_t rp = need(text.find(')', lp));
             for (auto& a : splitArgs(text.substr(lp + 1, rp - lp - 1))) {
                 std::istringstream is(a);
+                is.exceptions(std::ios::badbit);
                 string t, type, last;
                 while (is >> t) {
                     if (t[0] == '.' && typeSize(t.substr(1))) {
