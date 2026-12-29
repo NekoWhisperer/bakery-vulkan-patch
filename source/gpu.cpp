@@ -196,6 +196,7 @@ std::vector<GpuDeviceInfo>& Gpu::devices() {
     vkEnumeratePhysicalDevices(gInstance, &n, nullptr);
     std::vector<VkPhysicalDevice> pd(n);
     vkEnumeratePhysicalDevices(gInstance, &n, pd.data());
+    pd.resize(n);
     for (VkPhysicalDevice p : pd) {
         GpuDeviceInfo d;
         d.phys = p;
@@ -215,6 +216,7 @@ std::vector<GpuDeviceInfo>& Gpu::devices() {
         vkEnumerateDeviceExtensionProperties(p, nullptr, &en, nullptr);
         std::vector<VkExtensionProperties> ex(en);
         vkEnumerateDeviceExtensionProperties(p, nullptr, &en, ex.data());
+        ex.resize(en);
         auto has = [&](const char* e) {
             return std::any_of(ex.begin(), ex.end(), [&](const VkExtensionProperties& x) { return !strcmp(x.extensionName, e); });
         };
@@ -252,7 +254,9 @@ std::vector<GpuDeviceInfo>& Gpu::devices() {
     return list;
 }
 
-Gpu::Gpu(const GpuDeviceInfo& d) : info(d) {
+// Goes through the empty constructor, so that the destructor also runs when an error ends this one early.
+Gpu::Gpu(const GpuDeviceInfo& d) : Gpu() {
+    info = d;
     uint32_t qn = 0;
     vkGetPhysicalDeviceQueueFamilyProperties(d.phys, &qn, nullptr);
     std::vector<VkQueueFamilyProperties> q(qn);
@@ -284,6 +288,7 @@ Gpu::Gpu(const GpuDeviceInfo& d) : info(d) {
     vkEnumerateDeviceExtensionProperties(d.phys, nullptr, &en, nullptr);
     std::vector<VkExtensionProperties> ex(en);
     vkEnumerateDeviceExtensionProperties(d.phys, nullptr, &en, ex.data());
+    ex.resize(en);
     for (auto& e : ex) {
         if (!strcmp(e.extensionName, "VK_EXT_memory_budget")) {
             memoryBudget = true;
@@ -296,10 +301,11 @@ Gpu::Gpu(const GpuDeviceInfo& d) : info(d) {
     ci.pQueueCreateInfos = &qi;
     ci.enabledExtensionCount = (uint32_t)ext.size();
     ci.ppEnabledExtensionNames = ext.data();
-    vkCheck(vkCreateDevice(d.phys, &ci, nullptr, &dev), "vkCreateDevice");
+    vkMake(vkCreateDevice, d.phys, ci, dev, "vkCreateDevice");
 #define X(n) n = (PFN_##n)vkGetDeviceProcAddr(dev, #n); if (!n) { throw std::runtime_error("missing Vulkan function " #n); }
     VK_FUNCS(X)
 #undef X
+    loaded = true;
     vkGetDeviceQueue(dev, fam, 0, &queue);
     vkGetPhysicalDeviceMemoryProperties(d.phys, &memProps);
     VkPhysicalDeviceVulkan12Properties p12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES};
@@ -308,27 +314,30 @@ Gpu::Gpu(const GpuDeviceInfo& d) : info(d) {
     VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
     p2.pNext = &ap;
     vkGetPhysicalDeviceProperties2(d.phys, &p2);
+    maxImage2D = p2.properties.limits.maxImageDimension2D;
+    maxImageCube = p2.properties.limits.maxImageDimensionCube;
     scratchAlign = std::max(1u, ap.minAccelerationStructureScratchOffsetAlignment);
     floatControls = p12.shaderSignedZeroInfNanPreserveFloat32;
     VkCommandPoolCreateInfo pi{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
     pi.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
     pi.queueFamilyIndex = fam;
-    vkCheck(vkCreateCommandPool(dev, &pi, nullptr, &pool), "vkCreateCommandPool");
+    vkMake(vkCreateCommandPool, dev, pi, pool, "vkCreateCommandPool");
     VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
     ai.commandPool = pool;
     ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
     ai.commandBufferCount = 1;
     vkCheck(vkAllocateCommandBuffers(dev, &ai, &cmd), "vkAllocateCommandBuffers");
     VkFenceCreateInfo fi{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
-    vkCheck(vkCreateFence(dev, &fi, nullptr, &fence), "vkCreateFence");
+    vkMake(vkCreateFence, dev, fi, fence, "vkCreateFence");
     pcacheKey = hash64(p2.properties.pipelineCacheUUID, VK_UUID_SIZE, hash64(&p2.properties.driverVersion, 4));
     std::vector<char> blob = readCache(L"pipelines2.bin", pcacheKey);
     VkPipelineCacheCreateInfo pc{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
     pc.initialDataSize = blob.size();
     pc.pInitialData = blob.data();
     if (vkCreatePipelineCache(dev, &pc, nullptr, &pcache) != VK_SUCCESS) {
+        pcache = VK_NULL_HANDLE;
         pc.initialDataSize = 0;
-        vkCheck(vkCreatePipelineCache(dev, &pc, nullptr, &pcache), "vkCreatePipelineCache");
+        vkMake(vkCreatePipelineCache, dev, pc, pcache, "vkCreatePipelineCache");
     }
     const VkDeviceSize kStage = 32 << 20;
     upBuf = createBuffer(kStage, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, Upload);
@@ -353,6 +362,13 @@ void Gpu::savePipelineCache() {
 
 Gpu::~Gpu() {
     if (!dev) {
+        return;
+    }
+    if (!loaded) {
+        auto f = (PFN_vkDestroyDevice)vkGetDeviceProcAddr(dev, "vkDestroyDevice");
+        if (f) {
+            f(dev, nullptr);
+        }
         return;
     }
     vkDeviceWaitIdle(dev);
@@ -398,7 +414,7 @@ Allocation Gpu::alloc(const VkMemoryRequirements& r, uint32_t type, bool image) 
     bool mappable = memProps.memoryTypes[type].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
     if (r.size > kBlock / 4 || mappable) {
         ai.allocationSize = r.size;
-        vkCheck(vkAllocateMemory(dev, &ai, nullptr, &a.mem), "allocating GPU memory");
+        vkMake(vkAllocateMemory, dev, ai, a.mem, "allocating GPU memory");
         return a;
     }
     auto& list = blocks[type * 2 + (image ? 1 : 0)];
@@ -425,7 +441,7 @@ Allocation Gpu::alloc(const VkMemoryRequirements& r, uint32_t type, bool image) 
         }
         std::unique_ptr<MemBlock> nb(new MemBlock);
         ai.allocationSize = kBlock;
-        vkCheck(vkAllocateMemory(dev, &ai, nullptr, &nb->mem), "allocating GPU memory");
+        vkMake(vkAllocateMemory, dev, ai, nb->mem, "allocating GPU memory");
         nb->size = kBlock;
         nb->freeRanges[0] = kBlock;
         list.push_back(std::move(nb));
@@ -464,22 +480,22 @@ GpuBuffer Gpu::createBuffer(VkDeviceSize size, VkBufferUsageFlags usage, Kind ki
     VkBufferCreateInfo ci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
     ci.size = b.size;
     ci.usage = usage | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
-    vkCheck(vkCreateBuffer(dev, &ci, nullptr, &b.buf), "vkCreateBuffer");
-    VkMemoryRequirements r;
-    vkGetBufferMemoryRequirements(dev, b.buf, &r);
-    uint32_t t = kind == Local ? memType(r.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0)
-                 : kind == Upload ? memType(r.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 0)
-                 : memType(r.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+    vkMake(vkCreateBuffer, dev, ci, b.buf, "vkCreateBuffer");
     // dedicated allocations for host visible memory keep mapping trivial
     try {
+        VkMemoryRequirements r;
+        vkGetBufferMemoryRequirements(dev, b.buf, &r);
+        uint32_t t = kind == Local ? memType(r.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0)
+                     : kind == Upload ? memType(r.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 0)
+                     : memType(r.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
         b.mem = alloc(r, t, false);
+        vkCheck(vkBindBufferMemory(dev, b.buf, b.mem.mem, b.mem.offset), "vkBindBufferMemory");
+        if (kind != Local) {
+            vkCheck(vkMapMemory(dev, b.mem.mem, b.mem.offset, VK_WHOLE_SIZE, 0, &b.mapped), "vkMapMemory");
+        }
     } catch (...) {
-        vkDestroyBuffer(dev, b.buf, nullptr);
+        destroy(b);
         throw;
-    }
-    vkCheck(vkBindBufferMemory(dev, b.buf, b.mem.mem, b.mem.offset), "vkBindBufferMemory");
-    if (kind != Local) {
-        vkCheck(vkMapMemory(dev, b.mem.mem, b.mem.offset, VK_WHOLE_SIZE, 0, &b.mapped), "vkMapMemory");
     }
     VkBufferDeviceAddressInfo ai{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
     ai.buffer = b.buf;

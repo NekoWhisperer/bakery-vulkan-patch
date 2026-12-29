@@ -1669,11 +1669,11 @@ return at(r)+uint64_t(es)*(x+uint64_t(w)*(y+uint64_t(h)*z));}
 )";
 
 static const char* kIdPrelude = R"(
-uint idw(uint id,uint k){return M32(at(2u)+uint64_t(id)*32ul+uint64_t(k*4u)).v;}
+uint idw(uint id,uint k){return id>=V.v[6]?0u:M32(at(2u)+uint64_t(id)*32ul+uint64_t(k*4u)).v;}
 uvec3 bufSizeId(uint id){return uvec3(idw(id,2u),idw(id,3u),idw(id,4u));}
 uint64_t bufGetId(uint id,uint es,uint64_t x,uint64_t y,uint64_t z){
 uvec3 s=bufSizeId(id);
-if(id>=V.v[6]||x>=uint64_t(s.x)||y>=uint64_t(s.y)||z>=uint64_t(s.z)){return at(0u);}
+if(x>=uint64_t(s.x)||y>=uint64_t(s.y)||z>=uint64_t(s.z)){return at(0u);}
 return packUint2x32(uvec2(idw(id,0u),idw(id,1u)))+uint64_t(es)*(x+uint64_t(s.x)*(y+uint64_t(s.y)*z));}
 )";
 
@@ -1681,14 +1681,18 @@ static const char* kTexPrelude = R"(
 layout(set=0,binding=2) uniform sampler2D T2[];
 layout(set=0,binding=3) uniform usampler2D TU[];
 layout(set=0,binding=4) uniform samplerCube TC[];
-uint texFlags(uint id){return M32(at(4u)+uint64_t(id)*4ul).v;}
+uint texFlags(uint id){return id>=V.v[7]?0u:M32(at(4u)+uint64_t(id)*4ul).v;}
 vec4 tex2(uint id,vec2 p,float lod){
-if((texFlags(id)&1u)!=0u){p/=vec2(textureSize(T2[nonuniformEXT(id)],0));}
+uint f=texFlags(id);
+if((f&2u)==0u){return vec4(0);}
+if((f&1u)!=0u){p/=vec2(textureSize(T2[nonuniformEXT(id)],0));}
 return textureLod(T2[nonuniformEXT(id)],p,lod);}
 uvec4 texU(uint id,vec2 p){
-if((texFlags(id)&1u)!=0u){p/=vec2(textureSize(TU[nonuniformEXT(id)],0));}
+uint f=texFlags(id);
+if((f&4u)==0u){return uvec4(0);}
+if((f&1u)!=0u){p/=vec2(textureSize(TU[nonuniformEXT(id)],0));}
 return textureLod(TU[nonuniformEXT(id)],p,0.0);}
-vec4 texC(uint id,vec3 p,float lod){return textureLod(TC[nonuniformEXT(id)],p,lod);}
+vec4 texC(uint id,vec3 p,float lod){return (texFlags(id)&8u)==0u?vec4(0): textureLod(TC[nonuniformEXT(id)],p,lod);}
 )";
 
 struct Linker {

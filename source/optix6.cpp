@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <set>
 #include <sstream>
 
 static const char* kVersion = "0.2.0";
@@ -51,9 +52,16 @@ struct Buffer : Obj {
     bool gpuValid = false;          // GPU copy matches the contents
     int mapCount = 0;
     bool mapWrites = false;
-    uint64_t version = 1;           // bumped on every change of contents
+    uint64_t version = 0;           // changes with the contents and is never shared by two buffers
     GpuBuffer gpu;
-    explicit Buffer(Ctx* c) : Obj(T_BUFFER, c) {}
+    explicit Buffer(Ctx* c) : Obj(T_BUFFER, c) {
+        touch();
+    }
+
+    void touch() {
+        static uint64_t last = 0;
+        version = ++last;
+    }
 
     size_t elementSize() const {
         if (format == FMT_USER) {
@@ -192,12 +200,18 @@ struct Ctx : Obj {
     explicit Ctx(const GpuDeviceInfo& d) : Obj(T_CONTEXT, nullptr), gpu(d) {
         ctx = this;
         sink = gpu.createBuffer(4096, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, Gpu::Local);
-        vkCmdFillBuffer(gpu.begin(), sink.buf, 0, VK_WHOLE_SIZE, 0);
-        gpu.submit();
+        try {
+            vkCmdFillBuffer(gpu.begin(), sink.buf, 0, VK_WHOLE_SIZE, 0);
+            gpu.submit();
+        } catch (...) {
+            gpu.destroy(sink);
+            throw;
+        }
     }
 
     template <class T> T* add(T* o) {
-        objs.emplace_back(o);
+        std::unique_ptr<Obj> p(o);
+        objs.push_back(std::move(p));
         return o;
     }
 
@@ -226,11 +240,14 @@ struct Ctx : Obj {
     }
 
     void freeDescriptors() {
-        if (setLayout) {
-            vkDestroyDescriptorPool(gpu.dev, descPool, nullptr);
-            vkDestroyPipelineLayout(gpu.dev, pipeLayout, nullptr);
-            vkDestroyDescriptorSetLayout(gpu.dev, setLayout, nullptr);
-        }
+        vkDestroyDescriptorPool(gpu.dev, descPool, nullptr);
+        vkDestroyPipelineLayout(gpu.dev, pipeLayout, nullptr);
+        vkDestroyDescriptorSetLayout(gpu.dev, setLayout, nullptr);
+        descPool = VK_NULL_HANDLE;
+        pipeLayout = VK_NULL_HANDLE;
+        setLayout = VK_NULL_HANDLE;
+        set = VK_NULL_HANDLE;
+        descTex = 0;
         for (auto& p : pipelines) {
             if (p.second->pipe) {
                 vkDestroyPipeline(gpu.dev, p.second->pipe, nullptr);
@@ -272,18 +289,22 @@ struct Ctx : Obj {
             if (b->gpu.buf && b->gpuValid && !b->hostValid) {
                 toHost(b);
             }
+            b->gpuValid = false;    // first, because creating the new buffer can fail
             gpu.destroy(b->gpu);
             b->gpu = gpu.createBuffer(n, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
                                       VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR, Gpu::Local);
-            b->gpuValid = false;
-            if (!b->hostValid) {
-                vkCmdFillBuffer(gpu.begin(), b->gpu.buf, 0, VK_WHOLE_SIZE, 0);
-                gpu.submit();
-                b->gpuValid = true;
-            }
         }
-        if (!b->gpuValid && b->hostValid && b->mapCount == 0) {
-            gpu.upload(b->gpu, b->host.data(), n);
+        if (b->gpuValid) {
+            return;
+        }
+        if (!b->hostValid) {
+            vkCmdFillBuffer(gpu.begin(), b->gpu.buf, 0, VK_WHOLE_SIZE, 0);
+            gpu.submit();
+            b->gpuValid = true;
+            return;
+        }
+        gpu.upload(b->gpu, b->host.data(), n);
+        if (b->mapCount == 0) {
             b->gpuValid = true;
             std::vector<uint8_t>().swap(b->host);       // the GPU copy is authoritative from here on
             b->hostValid = false;
@@ -337,23 +358,32 @@ struct Ctx : Obj {
         if (!s->cube && b->d > 1) {
             throw std::runtime_error("3D and layered textures are not supported");
         }
-        uint32_t layers = s->cube ? 6 : 1;
+        if (s->cube && (b->d != 6 || b->w != b->h)) {
+            throw std::runtime_error("a cubemap needs six square faces");
+        }
+        if (std::max(b->w, b->h) > (s->cube ? gpu.maxImageCube : gpu.maxImage2D)) {
+            throw std::runtime_error("a texture of " + std::to_string(b->w) + "x" + std::to_string(b->h) + " is larger than this GPU supports");
+        }
+        uint32_t layers = s->cube ? 6 : 1, levels = 1;
+        while (levels < b->levels && (std::max(b->w, b->h) >> levels)) {
+            levels++;
+        }
         VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
         ci.flags = s->cube ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0;
         ci.imageType = VK_IMAGE_TYPE_2D;
         ci.format = f;
         ci.extent = {(uint32_t)b->w, (uint32_t)b->h, 1};
-        ci.mipLevels = b->levels;
+        ci.mipLevels = levels;
         ci.arrayLayers = layers;
         ci.samples = VK_SAMPLE_COUNT_1_BIT;
         ci.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-        vkCheck(vkCreateImage(gpu.dev, &ci, nullptr, &s->img), "creating a texture");
+        vkMake(vkCreateImage, gpu.dev, ci, s->img, "creating a texture");
         VkMemoryRequirements r;
         vkGetImageMemoryRequirements(gpu.dev, s->img, &r);
         s->mem = gpu.alloc(r, gpu.memType(r.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0), true);
         vkCheck(vkBindImageMemory(gpu.dev, s->img, s->mem.mem, s->mem.offset), "vkBindImageMemory");
 
-        GpuBuffer tmp;
+        ScopedBuffer tmp(gpu);
         VkBuffer src = b->gpu.buf;
         std::vector<VkBufferImageCopy> rg;
         size_t texel = b->elementSize();
@@ -364,12 +394,12 @@ struct Ctx : Obj {
             for (size_t i = 0; i < n; i++) {
                 memcpy(&ex[i * 4], &in[i * 3], 12);
             }
-            tmp = gpu.createBuffer(n * 16, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, Gpu::Local);
-            gpu.upload(tmp, ex.data(), n * 16);
-            src = tmp.buf;
+            tmp.b = gpu.createBuffer(n * 16, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, Gpu::Local);
+            gpu.upload(tmp.b, ex.data(), n * 16);
+            src = tmp.b.buf;
             texel = 16;
         }
-        for (uint32_t l = 0; l < b->levels; l++) {
+        for (uint32_t l = 0; l < levels; l++) {
             VkBufferImageCopy c{};
             c.bufferOffset = b->levelOffset(l) / b->elementSize() * texel;
             c.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, l, 0, layers};
@@ -381,7 +411,7 @@ struct Ctx : Obj {
         if (!aligned) {
             std::vector<uint8_t> in(b->bytes()), ex;
             gpu.download(b->gpu, in.data(), in.size());
-            for (uint32_t l = 0; l < b->levels; l++) {
+            for (uint32_t l = 0; l < levels; l++) {
                 while (ex.size() % 16) {
                     ex.push_back(0);
                 }
@@ -389,9 +419,9 @@ struct Ctx : Obj {
                 rg[l].bufferOffset = ex.size();
                 ex.insert(ex.end(), in.begin() + o, in.begin() + o + b->levelBytes(l));
             }
-            tmp = gpu.createBuffer(ex.size(), VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, Gpu::Local);
-            gpu.upload(tmp, ex.data(), ex.size());
-            src = tmp.buf;
+            tmp.b = gpu.createBuffer(ex.size(), VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, Gpu::Local);
+            gpu.upload(tmp.b, ex.data(), ex.size());
+            src = tmp.b.buf;
         }
         VkCommandBuffer cmd = gpu.begin();
         VkImageMemoryBarrier ib{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
@@ -399,7 +429,7 @@ struct Ctx : Obj {
         ib.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
         ib.srcQueueFamilyIndex = ib.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
         ib.image = s->img;
-        ib.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, b->levels, 0, layers};
+        ib.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, levels, 0, layers};
         vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &ib);
         vkCmdCopyBufferToImage(cmd, src, s->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, (uint32_t)rg.size(), rg.data());
         ib.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
@@ -408,14 +438,13 @@ struct Ctx : Obj {
         ib.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
         vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1, &ib);
         gpu.submit();
-        gpu.destroy(tmp);
 
         VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
         vi.image = s->img;
         vi.viewType = s->cube ? VK_IMAGE_VIEW_TYPE_CUBE : VK_IMAGE_VIEW_TYPE_2D;
         vi.format = f;
         vi.subresourceRange = ib.subresourceRange;
-        vkCheck(vkCreateImageView(gpu.dev, &vi, nullptr, &s->view), "vkCreateImageView");
+        vkMake(vkCreateImageView, gpu.dev, vi, s->view, "vkCreateImageView");
         VkSamplerCreateInfo si{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
         VkFormatProperties fp;
         vkGetPhysicalDeviceFormatProperties(gpu.info.phys, f, &fp);
@@ -435,8 +464,8 @@ struct Ctx : Obj {
         si.addressModeV = wrap(1);
         si.addressModeW = wrap(2);
         si.borderColor = s->integer ? VK_BORDER_COLOR_INT_TRANSPARENT_BLACK : VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;
-        si.maxLod = s->mipF == 2 ? 0.0f : (float)b->levels;
-        vkCheck(vkCreateSampler(gpu.dev, &si, nullptr, &s->smp), "vkCreateSampler");
+        si.maxLod = s->mipF == 2 ? 0.0f : (float)levels;
+        vkMake(vkCreateSampler, gpu.dev, si, s->smp, "vkCreateSampler");
         s->dirty = false;
         s->seenVersion = b->version;
         texturesChanged = true;
@@ -449,11 +478,10 @@ struct Ctx : Obj {
         while (need < samplers.size()) {
             need *= 2;
         }
-        if (setLayout && descTex >= need) {
+        if (descTex >= need) {
             return;
         }
         freeDescriptors();
-        descTex = need;
         VkDescriptorSetLayoutBinding b[5] = {};
         VkDescriptorBindingFlags fl[5] = {};
         VkDescriptorType ty[5] = {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
@@ -472,25 +500,26 @@ struct Ctx : Obj {
         li.pNext = &bf;
         li.bindingCount = 5;
         li.pBindings = b;
-        vkCheck(vkCreateDescriptorSetLayout(gpu.dev, &li, nullptr, &setLayout), "vkCreateDescriptorSetLayout");
+        vkMake(vkCreateDescriptorSetLayout, gpu.dev, li, setLayout, "vkCreateDescriptorSetLayout");
         VkPushConstantRange pr{VK_SHADER_STAGE_COMPUTE_BIT, 0, 20};
         VkPipelineLayoutCreateInfo pl{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
         pl.setLayoutCount = 1;
         pl.pSetLayouts = &setLayout;
         pl.pushConstantRangeCount = 1;
         pl.pPushConstantRanges = &pr;
-        vkCheck(vkCreatePipelineLayout(gpu.dev, &pl, nullptr, &pipeLayout), "vkCreatePipelineLayout");
+        vkMake(vkCreatePipelineLayout, gpu.dev, pl, pipeLayout, "vkCreatePipelineLayout");
         VkDescriptorPoolSize ps[3] = {{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1}, {VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 1}, {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, need * 3}};
         VkDescriptorPoolCreateInfo pi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
         pi.maxSets = 1;
         pi.poolSizeCount = 3;
         pi.pPoolSizes = ps;
-        vkCheck(vkCreateDescriptorPool(gpu.dev, &pi, nullptr, &descPool), "vkCreateDescriptorPool");
+        vkMake(vkCreateDescriptorPool, gpu.dev, pi, descPool, "vkCreateDescriptorPool");
         VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
         ai.descriptorPool = descPool;
         ai.descriptorSetCount = 1;
         ai.pSetLayouts = &setLayout;
         vkCheck(vkAllocateDescriptorSets(gpu.dev, &ai, &set), "vkAllocateDescriptorSets");
+        descTex = need;             // set last, so that a failure above is retried and not mistaken for a finished set
         texturesChanged = true;
     }
 
@@ -516,7 +545,7 @@ struct Ctx : Obj {
         std::vector<VkDescriptorImageInfo> ii(samplers.size());
         if (texturesChanged) {
             for (Sampler* s : samplers) {
-                if (!s || !s->view) {
+                if (!s || !s->view || !s->smp) {
                     continue;
                 }
                 ii[s->id] = {s->smp, s->view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
@@ -577,7 +606,7 @@ struct Ctx : Obj {
         mi.codeSize = spv.size() * 4;
         mi.pCode = spv.data();
         VkShaderModule mod;
-        vkCheck(vkCreateShaderModule(gpu.dev, &mi, nullptr, &mod), "vkCreateShaderModule");
+        vkMake(vkCreateShaderModule, gpu.dev, mi, mod, "vkCreateShaderModule");
         VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
         ci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
         ci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
@@ -608,16 +637,17 @@ struct Ctx : Obj {
                 k << ",c" << p.get();
             }
         }
-        auto& p = pipelines[k.str()];
-        if (!p) {
+        auto it = pipelines.find(k.str());
+        if (it == pipelines.end()) {
             std::unique_ptr<Pipeline> n(new Pipeline);
             n->link = linkPrograms(in);
-            p = std::move(n);
+            it = pipelines.emplace(k.str(), std::move(n)).first;
         }
+        Pipeline* p = it->second.get();
         if (!p->pipe) {
             p->pipe = compile(p->link.glsl);
         }
-        return p.get();
+        return p;
     }
 
     // ---- variables
@@ -692,21 +722,25 @@ struct Ctx : Obj {
         bi.pGeometries = &g;
         VkAccelerationStructureBuildSizesInfoKHR sz{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR};
         vkGetAccelerationStructureBuildSizesKHR(gpu.dev, VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR, &bi, &count, &sz);
+        ScopedBuffer scratch(gpu, sz.buildScratchSize + gpu.scratchAlign, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, Gpu::Local);
         AccelStruct a;
         a.buf = gpu.createBuffer(sz.accelerationStructureSize, VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR, Gpu::Local);
-        VkAccelerationStructureCreateInfoKHR ci{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR};
-        ci.buffer = a.buf.buf;
-        ci.size = sz.accelerationStructureSize;
-        ci.type = type;
-        vkCheck(vkCreateAccelerationStructureKHR(gpu.dev, &ci, nullptr, &a.as), "creating the ray tracing structure");
-        GpuBuffer scratch = gpu.createBuffer(sz.buildScratchSize + gpu.scratchAlign, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, Gpu::Local);
-        bi.dstAccelerationStructure = a.as;
-        bi.scratchData.deviceAddress = (scratch.addr + gpu.scratchAlign - 1) / gpu.scratchAlign * gpu.scratchAlign;
-        VkAccelerationStructureBuildRangeInfoKHR rg{count, 0, 0, 0};
-        const VkAccelerationStructureBuildRangeInfoKHR* prg = &rg;
-        vkCmdBuildAccelerationStructuresKHR(gpu.begin(), 1, &bi, &prg);
-        gpu.submit();
-        gpu.destroy(scratch);
+        try {
+            VkAccelerationStructureCreateInfoKHR ci{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR};
+            ci.buffer = a.buf.buf;
+            ci.size = sz.accelerationStructureSize;
+            ci.type = type;
+            vkMake(vkCreateAccelerationStructureKHR, gpu.dev, ci, a.as, "creating the ray tracing structure");
+            bi.dstAccelerationStructure = a.as;
+            bi.scratchData.deviceAddress = (scratch.b.addr + gpu.scratchAlign - 1) / gpu.scratchAlign * gpu.scratchAlign;
+            VkAccelerationStructureBuildRangeInfoKHR rg{count, 0, 0, 0};
+            const VkAccelerationStructureBuildRangeInfoKHR* prg = &rg;
+            vkCmdBuildAccelerationStructuresKHR(gpu.begin(), 1, &bi, &prg);
+            gpu.submit();
+        } catch (...) {
+            freeAs(a);
+            throw;
+        }
         VkAccelerationStructureDeviceAddressInfoKHR ai{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR};
         ai.accelerationStructure = a.as;
         a.addr = vkGetAccelerationStructureDeviceAddressKHR(gpu.dev, &ai);
@@ -740,6 +774,14 @@ struct Ctx : Obj {
             if (!g->vb) {
                 throw std::runtime_error("triangle geometry without vertices");
             }
+            // the driver reads these ranges without any check of its own
+            uint64_t stride = g->vstride ? g->vstride : 12, corners = (uint64_t)g->prims * 3;
+            if (stride < 12 || stride > 65536 || g->voff > g->vb->bytes() || (g->vcount && (g->vcount - 1) * stride + 12 > g->vb->bytes() - g->voff)) {
+                throw std::runtime_error("the vertex buffer is smaller than the mesh");
+            }
+            if (g->ib ? g->ioff > g->ib->bytes() || corners * 4 > g->ib->bytes() - g->ioff : corners > g->vcount) {
+                throw std::runtime_error("the index buffer is smaller than the mesh");
+            }
             ensureGpu(g->vb);
             ag.geometryType = VK_GEOMETRY_TYPE_TRIANGLES_KHR;
             auto& t = ag.geometry.triangles;
@@ -764,23 +806,21 @@ struct Ctx : Obj {
         in.bbox = g->bbox->info;
         Pipeline* p = getPipeline(in);
         prepareObjects(in.bbox.get(), gi);
-        GpuBuffer boxes = gpu.createBuffer(std::max(1u, g->prims) * 24ull, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR | VK_BUFFER_USAGE_TRANSFER_SRC_BIT, Gpu::Local);
+        ScopedBuffer boxes(gpu, std::max(1u, g->prims) * 24ull, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR | VK_BUFFER_USAGE_TRANSFER_SRC_BIT, Gpu::Local);
         std::vector<uint32_t> v(p->link.instanceBase + p->link.instanceStride);
         header(v, p);
-        v[10] = (uint32_t)boxes.addr;
-        v[11] = (uint32_t)(boxes.addr >> 32);
-        fillRecord(&v[p->link.instanceBase + p->link.instanceRecords[in.bbox.get()]], in.bbox.get(), gi);
+        v[10] = (uint32_t)boxes.b.addr;
+        v[11] = (uint32_t)(boxes.b.addr >> 32);
+        fillRecord(v.data() + p->link.instanceBase + p->link.instanceRecords[in.bbox.get()], in.bbox.get(), gi);
         setVars(v);
         writeDescriptors(VK_NULL_HANDLE);
         uint32_t w = std::min(g->prims, 65536u);
         dispatch(p, w, (g->prims + w - 1) / std::max(w, 1u), g->prims);
         ag.geometryType = VK_GEOMETRY_TYPE_AABBS_KHR;
         ag.geometry.aabbs.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_AABBS_DATA_KHR;
-        ag.geometry.aabbs.data.deviceAddress = boxes.addr;
+        ag.geometry.aabbs.data.deviceAddress = boxes.b.addr;
         ag.geometry.aabbs.stride = 24;
-        AccelStruct a = buildAs(VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR, ag, g->prims);
-        gpu.destroy(boxes);
-        return a;
+        return buildAs(VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR, ag, g->prims);
     }
 
     Scene& ensureScene(Group* root) {
@@ -794,29 +834,39 @@ struct Ctx : Obj {
         if (!dirty) {
             return s;
         }
+        if (list.size() > (1u << 24)) {
+            throw std::runtime_error("too many geometry instances");
+        }
         s.valid = false;
         s.instances = list;
-        std::map<GeometryBase*, AccelStruct> nb;
+        std::set<GeometryBase*> used;
         for (Instance* gi : list) {
             GeometryBase* g = gi->geom;
-            if (nb.count(g)) {
+            if (!used.insert(g).second) {
                 continue;
             }
             // custom geometry depends on arbitrary variables, so it is always rebuilt
             std::pair<uint64_t, uint64_t> ver(g->vb ? g->vb->version : 0, g->ib ? g->ib->version : 0);
             auto old = s.blas.find(g);
-            if (g->type == T_TRIANGLES && old != s.blas.end() && s.blasVersion[g] == ver) {
-                nb[g] = old->second;
-                s.blas.erase(old);
-            } else {
-                nb[g] = buildBlas(gi);
-                s.blasVersion[g] = ver;
+            if (g->type == T_TRIANGLES && old != s.blas.end() && s.blasVersion.count(g) && s.blasVersion[g] == ver) {
+                continue;
             }
+            // every structure stays owned by the scene, so that nothing is lost if a build fails half-way
+            AccelStruct& slot = s.blas[g];
+            freeAs(slot);
+            s.blasVersion.erase(g);
+            slot = buildBlas(gi);
+            s.blasVersion[g] = ver;
         }
-        for (auto& b : s.blas) {
-            freeAs(b.second);
+        for (auto it = s.blas.begin(); it != s.blas.end();) {
+            if (used.count(it->first)) {
+                ++it;
+                continue;
+            }
+            freeAs(it->second);
+            s.blasVersion.erase(it->first);
+            it = s.blas.erase(it);
         }
-        s.blas = nb;
         std::vector<VkAccelerationStructureInstanceKHR> inst(std::max<size_t>(list.size(), 1));
         for (size_t i = 0; i < list.size(); i++) {
             auto& x = inst[i];
@@ -827,15 +877,14 @@ struct Ctx : Obj {
             x.flags = VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR;
             x.accelerationStructureReference = s.blas[list[i]->geom].addr;
         }
-        GpuBuffer ib = gpu.createBuffer(inst.size() * sizeof(inst[0]), VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR | VK_BUFFER_USAGE_TRANSFER_DST_BIT, Gpu::Local);
-        gpu.upload(ib, inst.data(), inst.size() * sizeof(inst[0]));
+        ScopedBuffer ib(gpu, inst.size() * sizeof(inst[0]), VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR | VK_BUFFER_USAGE_TRANSFER_DST_BIT, Gpu::Local);
+        gpu.upload(ib.b, inst.data(), inst.size() * sizeof(inst[0]));
         VkAccelerationStructureGeometryKHR ag{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR};
         ag.geometryType = VK_GEOMETRY_TYPE_INSTANCES_KHR;
         ag.geometry.instances.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_INSTANCES_DATA_KHR;
-        ag.geometry.instances.data.deviceAddress = ib.addr;
+        ag.geometry.instances.data.deviceAddress = ib.b.addr;
         freeAs(s.tlas);
         s.tlas = buildAs(VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR, ag, (uint32_t)list.size());
-        gpu.destroy(ib);
         s.valid = true;
         return s;
     }
@@ -855,8 +904,8 @@ struct Ctx : Obj {
         }
         std::vector<uint32_t> tex(samplers.size());
         for (Sampler* s : samplers) {
-            if (s) {
-                tex[s->id] = s->indexMode == 1 ? 1 : 0;
+            if (s && s->view && s->smp) {
+                tex[s->id] = (s->indexMode == 1 ? 1 : 0) | (s->cube ? 8 : s->integer ? 4 : 2);
             }
         }
         put(idBuf, ids);
@@ -865,6 +914,7 @@ struct Ctx : Obj {
         ad(2, idBuf.addr);
         ad(4, texInfo.addr);
         v[6] = (uint32_t)buffers.size();
+        v[7] = (uint32_t)samplers.size();
         v[8] = p->link.instanceBase;
         v[9] = p->link.instanceStride;
     }
@@ -1032,11 +1082,11 @@ struct Ctx : Obj {
         std::vector<uint32_t> v(L.instanceBase + (size_t)L.instanceStride * (scene ? std::max<size_t>(scene->instances.size(), 1) : 1));
         header(v, p);
         for (auto& r : L.globalRecords) {
-            fillRecord(&v[r.second], r.first, nullptr);
+            fillRecord(v.data() + r.second, r.first, nullptr);
         }
         if (scene) {
             for (size_t i = 0; i < scene->instances.size(); i++) {
-                uint32_t* rec = &v[L.instanceBase + i * L.instanceStride];
+                uint32_t* rec = v.data() + L.instanceBase + i * L.instanceStride;
                 rec[0] = kindOf[i];
                 for (auto& r : L.instanceRecords) {
                     fillRecord(rec + r.second, r.first, scene->instances[i]);
@@ -1051,7 +1101,7 @@ struct Ctx : Obj {
                 Buffer* b = (Buffer*)o.get();
                 if ((b->desc & BUF_OUTPUT) && b->gpuValid) {
                     b->hostValid = false;
-                    b->version++;
+                    b->touch();
                 }
             }
         }
@@ -1072,6 +1122,7 @@ static RTresult failure(Ctx* c, const char* fn, const std::string& e, RTresult c
     return code;
 }
 
+// No C++ exception may leave the DLL: Bakery is built with another compiler and could not catch it.
 template <class F> static RTresult guard(const char* fn, Ctx* c, F f) {
     try {
         return f();
@@ -1084,6 +1135,13 @@ template <class F> static RTresult guard(const char* fn, Ctx* c, F f) {
     } catch (...) {
         return failure(c, fn, "unknown error", RT_ERROR_INVALID_SOURCE);
     }
+}
+
+template <class T, class... A> static RTresult create(const char* fn, Ctx* c, T** out, A... a) {
+    return guard(fn, c, [&]() {
+        *out = c->add(new T(a...));
+        return RT_SUCCESS;
+    });
 }
 
 static bool trace() {
@@ -1231,12 +1289,14 @@ API rtContextLaunch2D(Ctx* c, unsigned e, RTsize w, RTsize h) {
 // ---- variables
 static RTresult declare(VarMap& m, Ctx* c, const char* n, Variable** v) {
     NEED(n && v);
-    auto it = m.find(n);
-    if (it == m.end()) {
-        it = m.emplace(n, c->add(new Variable(c, n))).first;
-    }
-    *v = it->second;
-    return RT_SUCCESS;
+    return guard("rtDeclareVariable", c, [&]() {
+        auto it = m.find(n);
+        if (it == m.end()) {
+            it = m.emplace(n, c->add(new Variable(c, n))).first;
+        }
+        *v = it->second;
+        return RT_SUCCESS;
+    });
 }
 API rtContextDeclareVariable(Ctx* c, const char* n, Variable** v) {
     CLEAR(v);
@@ -1254,7 +1314,7 @@ API rtContextRemoveVariable(Ctx* c, Variable* v) {
     return RT_SUCCESS;
 }
 static RTresult setVar(Variable* v, const void* p, size_t n) {
-    NEED(v);
+    NEED(v && p);
     v->obj = nullptr;
     memcpy(v->data, p, n);
     return RT_SUCCESS;
@@ -1294,6 +1354,7 @@ API rtVariableSet4ui(Variable* v, unsigned a, unsigned b, unsigned d, unsigned e
     return setVar(v, f, 16);
 }
 API rtVariableSetMatrix3x3fv(Variable* v, int transpose, const float* m) {
+    NEED(m);
     float f[9];
     for (int i = 0; i < 9; i++) {
         f[i] = transpose ? m[(i % 3) * 3 + i / 3] : m[i];
@@ -1349,9 +1410,11 @@ API rtProgramValidate(Program*) {
 API rtBufferCreate(Ctx* c, unsigned desc, Buffer** b) {
     CLEAR(b);
     NEED(c && b);
-    *b = c->add(new Buffer(c));
-    (*b)->desc = desc;
-    return RT_SUCCESS;
+    return guard("rtBufferCreate", c, [&]() {
+        *b = c->add(new Buffer(c));
+        (*b)->desc = desc;
+        return RT_SUCCESS;
+    });
 }
 static void resized(Buffer* b) {
     if (b->gpu.buf) {
@@ -1359,10 +1422,10 @@ static void resized(Buffer* b) {
     }
     std::vector<uint8_t>().swap(b->host);
     b->hostValid = b->gpuValid = false;
-    b->version++;
+    b->touch();
 }
 API rtBufferSetFormat(Buffer* b, unsigned f) {
-    NEED(b);
+    NEED(b && !b->mapCount);        // a change of size frees the memory that the caller still has mapped
     b->format = f;
     resized(b);
     return RT_SUCCESS;
@@ -1422,7 +1485,7 @@ API rtBufferUnmapEx(Buffer* b, unsigned) {
     if (--b->mapCount == 0 && b->mapWrites) {
         b->mapWrites = false;
         b->gpuValid = false;
-        b->version++;
+        b->touch();
     }
     return RT_SUCCESS;
 }
@@ -1431,12 +1494,14 @@ API rtBufferUnmap(Buffer* b) {
 }
 API rtBufferGetId(Buffer* b, int* id) {
     NEED(b && id);
-    if (!b->id) {
-        b->id = (int)b->ctx->buffers.size();
-        b->ctx->buffers.push_back(b);
-    }
-    *id = b->id;
-    return RT_SUCCESS;
+    return guard("rtBufferGetId", b->ctx, [&]() {
+        if (!b->id) {
+            b->ctx->buffers.push_back(b);
+            b->id = (int)b->ctx->buffers.size() - 1;
+        }
+        *id = b->id;
+        return RT_SUCCESS;
+    });
 }
 API rtBufferGetDevicePointer(Buffer* b, int, void** p) {
     CLEAR(p);
@@ -1478,10 +1543,14 @@ API rtBufferDestroy(Buffer* b) {
 API rtTextureSamplerCreate(Ctx* c, Sampler** s) {
     CLEAR(s);
     NEED(c && s);
-    *s = c->add(new Sampler(c));
-    (*s)->id = (int)c->samplers.size();
-    c->samplers.push_back(*s);
-    return RT_SUCCESS;
+    return guard("rtTextureSamplerCreate", c, [&]() {
+        c->samplers.reserve(c->samplers.size() + 1);
+        Sampler* n = c->add(new Sampler(c));
+        n->id = (int)c->samplers.size();
+        c->samplers.push_back(n);
+        *s = n;
+        return RT_SUCCESS;
+    });
 }
 API rtTextureSamplerDestroy(Sampler* s) {
     NEED(s);
@@ -1547,8 +1616,7 @@ API rtTextureSamplerSetBuffer(Sampler* s, unsigned, unsigned, Buffer* b) {
 API rtAccelerationCreate(Ctx* c, Accel** a) {
     CLEAR(a);
     NEED(c && a);
-    *a = c->add(new Accel(c));
-    return RT_SUCCESS;
+    return create("rtAccelerationCreate", c, a, c);
 }
 API rtAccelerationMarkDirty(Accel* a) {
     NEED(a);
@@ -1564,14 +1632,12 @@ API rtAccelerationSetTraverser(Accel*, const char*) {
 API rtGroupCreate(Ctx* c, Group** g) {
     CLEAR(g);
     NEED(c && g);
-    *g = c->add(new Group(T_GROUP, c));
-    return RT_SUCCESS;
+    return create("rtGroupCreate", c, g, T_GROUP, c);
 }
 API rtGeometryGroupCreate(Ctx* c, Group** g) {
     CLEAR(g);
     NEED(c && g);
-    *g = c->add(new Group(T_GGROUP, c));
-    return RT_SUCCESS;
+    return create("rtGeometryGroupCreate", c, g, T_GGROUP, c);
 }
 API rtGroupSetAcceleration(Group* g, Accel* a) {
     NEED(g);
@@ -1582,9 +1648,11 @@ API rtGeometryGroupSetAcceleration(Group* g, Accel* a) {
     return rtGroupSetAcceleration(g, a);
 }
 API rtGroupSetChildCount(Group* g, unsigned n) {
-    NEED(g);
-    g->kids.resize(n);
-    return RT_SUCCESS;
+    NEED(g && n <= (1u << 24));
+    return guard("rtGroupSetChildCount", g->ctx, [&]() {
+        g->kids.resize(n);
+        return RT_SUCCESS;
+    });
 }
 API rtGeometryGroupSetChildCount(Group* g, unsigned n) {
     return rtGroupSetChildCount(g, n);
@@ -1600,8 +1668,7 @@ API rtGeometryGroupSetChild(Group* g, unsigned i, Obj* o) {
 API rtGeometryInstanceCreate(Ctx* c, Instance** g) {
     CLEAR(g);
     NEED(c && g);
-    *g = c->add(new Instance(c));
-    return RT_SUCCESS;
+    return create("rtGeometryInstanceCreate", c, g, c);
 }
 API rtGeometryInstanceSetGeometry(Instance* i, GeometryBase* g) {
     NEED(i);
@@ -1614,9 +1681,11 @@ API rtGeometryInstanceSetGeometryTriangles(Instance* i, GeometryBase* g) {
     return RT_SUCCESS;
 }
 API rtGeometryInstanceSetMaterialCount(Instance* i, unsigned n) {
-    NEED(i);
-    i->mats.resize(n);
-    return RT_SUCCESS;
+    NEED(i && n <= (1u << 24));
+    return guard("rtGeometryInstanceSetMaterialCount", i->ctx, [&]() {
+        i->mats.resize(n);
+        return RT_SUCCESS;
+    });
 }
 API rtGeometryInstanceSetMaterial(Instance* i, unsigned k, Material* m) {
     NEED(i && k < i->mats.size());
@@ -1626,32 +1695,33 @@ API rtGeometryInstanceSetMaterial(Instance* i, unsigned k, Material* m) {
 API rtMaterialCreate(Ctx* c, Material** m) {
     CLEAR(m);
     NEED(c && m);
-    *m = c->add(new Material(c));
-    return RT_SUCCESS;
+    return create("rtMaterialCreate", c, m, c);
 }
 API rtMaterialSetClosestHitProgram(Material* m, unsigned r, Program* p) {
     NEED(m && r < 16);
     TR("closesthit[%u]=%s", r, p ? p->info->mod->file.c_str() : "null");
-    m->ch[r] = p;
-    return RT_SUCCESS;
+    return guard("rtMaterialSetClosestHitProgram", m->ctx, [&]() {
+        m->ch[r] = p;
+        return RT_SUCCESS;
+    });
 }
 API rtMaterialSetAnyHitProgram(Material* m, unsigned r, Program* p) {
     NEED(m && r < 16);
     TR("anyhit[%u]=%s", r, p ? p->info->mod->file.c_str() : "null");
-    m->ah[r] = p;
-    return RT_SUCCESS;
+    return guard("rtMaterialSetAnyHitProgram", m->ctx, [&]() {
+        m->ah[r] = p;
+        return RT_SUCCESS;
+    });
 }
 API rtGeometryCreate(Ctx* c, GeometryBase** g) {
     CLEAR(g);
     NEED(c && g);
-    *g = c->add(new GeometryBase(T_GEOMETRY, c));
-    return RT_SUCCESS;
+    return create("rtGeometryCreate", c, g, T_GEOMETRY, c);
 }
 API rtGeometryTrianglesCreate(Ctx* c, GeometryBase** g) {
     CLEAR(g);
     NEED(c && g);
-    *g = c->add(new GeometryBase(T_TRIANGLES, c));
-    return RT_SUCCESS;
+    return create("rtGeometryTrianglesCreate", c, g, T_TRIANGLES, c);
 }
 API rtGeometrySetPrimitiveCount(GeometryBase* g, unsigned n) {
     NEED(g);

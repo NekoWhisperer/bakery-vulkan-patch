@@ -88,12 +88,17 @@ struct Gpu {
     bool floatControls = false;
     bool memoryBudget = false;
     bool pcacheDirty = false;
+    bool loaded = false;                                // the device functions are usable
+    uint32_t maxImage2D = 0, maxImageCube = 0;
     uint64_t pcacheKey = 0;
     std::map<uint32_t, std::vector<std::unique_ptr<MemBlock>>> blocks;  // key: memory type * 2 + isImage
     GpuBuffer upBuf, downBuf;
 
     static std::vector<GpuDeviceInfo>& devices();       // enumerates once
+    Gpu() {}
     explicit Gpu(const GpuDeviceInfo& d);
+    Gpu(const Gpu&) = delete;
+    Gpu& operator=(const Gpu&) = delete;
     ~Gpu();
     uint32_t memType(uint32_t bits, VkMemoryPropertyFlags want, VkMemoryPropertyFlags prefer);
     Allocation alloc(const VkMemoryRequirements& r, uint32_t type, bool image);
@@ -109,4 +114,24 @@ struct Gpu {
     void savePipelineCache();
 };
 
+// A temporary buffer that is also freed when an error ends the work early.
+struct ScopedBuffer {
+    Gpu& gpu;
+    GpuBuffer b;
+    explicit ScopedBuffer(Gpu& g) : gpu(g) {}
+    ScopedBuffer(Gpu& g, VkDeviceSize size, VkBufferUsageFlags usage, Gpu::Kind kind) : gpu(g), b(g.createBuffer(size, usage, kind)) {}
+    ScopedBuffer(const ScopedBuffer&) = delete;
+    ScopedBuffer& operator=(const ScopedBuffer&) = delete;
+    ~ScopedBuffer() {
+        gpu.destroy(b);
+    }
+};
+
 void vkCheck(VkResult r, const char* what);
+
+// Creates a Vulkan object. The handle is only stored on success: after a failed call its value is undefined.
+template <class F, class D, class I, class T> void vkMake(F create, D dev, const I& info, T& out, const char* what) {
+    T h = VK_NULL_HANDLE;
+    vkCheck(create(dev, &info, nullptr, &h), what);
+    out = h;
+}
