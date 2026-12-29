@@ -1,0 +1,58 @@
+"""Builds the .unitypackage in the same tar and gzip layout as Bakery's own package.
+
+usage: make_package.py <existing BakeryVulkan .unitypackage> <output .unitypackage>
+Asset IDs and .meta files come from the existing package; file contents come from this repository.
+"""
+import os
+import struct
+import sys
+import tarfile
+import zlib
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+MTIME = 1767000000
+FILES = {
+    "Assets/Editor/x64/Bakery/optix.6.0.0.dll": "Assets/Editor/x64/Bakery/optix.6.0.0.dll",
+    "Assets/BakeryVulkan/README.md": "README.md",
+}
+
+
+def header(name, size, kind, mode):
+    b = bytearray(512)
+    b[0:len(name)] = name.encode()
+    b[100:108] = b"%06o\0\0" % mode
+    b[108:116] = b[116:124] = b"001750\0\0"
+    b[124:136] = b"%11o\0" % size
+    b[136:148] = b"%011o\0" % MTIME
+    b[148:156] = b" " * 8
+    b[156:157] = kind
+    b[257:265] = b"ustar\x0000"
+    b[265:270] = b[297:302] = b"unity"
+    b[329:345] = b"000000\0\0" * 2
+    b[148:156] = b"%6o\0 " % sum(b)
+    return bytes(b)
+
+
+def main():
+    source = tarfile.open(sys.argv[1])
+    members = [(m.name.rstrip("/"), None if m.isdir() else source.extractfile(m).read()) for m in source]
+    paths = {n.split("/")[0]: d.split(b"\n")[0].decode() for n, d in members if n.endswith("/pathname")}
+    out = b""
+    for name, data in members:
+        if data is None:
+            out += header(name, 0, b"5", 0o755)
+            continue
+        own = FILES.get(paths[name.split("/")[0]])
+        if name.endswith("/asset") and own:
+            with open(os.path.join(ROOT, own), "rb") as f:
+                data = f.read()
+        out += header(name, len(data), b"0", 0o644) + data + b"\0" * (-len(data) % 512)
+    out += b"\0" * 1024
+    out += b"\0" * (-len(out) % 10240)
+    z = zlib.compressobj(9, zlib.DEFLATED, -15)
+    with open(sys.argv[2], "wb") as f:
+        f.write(b"\x1f\x8b\x08\0" + struct.pack("<I", MTIME) + b"\x02\x03" + z.compress(out) + z.flush())
+        f.write(struct.pack("<II", zlib.crc32(out), len(out)))
+
+
+main()

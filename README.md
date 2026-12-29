@@ -11,7 +11,7 @@ Requirements: 64-bit Windows, a current graphics driver, and a GPU with hardware
 
 1. Import Bakery first, if it is not in the project yet.
 2. In Unity, choose **Assets > Import Package > Custom Package** and select
-   `BakeryVulkan-AMD-v0.1.0.unitypackage`. Keep every item ticked and click **Import**.
+   `BakeryVulkan-AMD-v0.2.0.unitypackage`. Keep every item ticked and click **Import**.
    This overwrites Bakery's `optix.6.0.0.dll`. Your backup is the Bakery package itself.
    (By hand instead: with Unity closed, copy the DLL from the zip into
    `Assets/Editor/x64/Bakery/`, and leave the `.meta` file as it is.)
@@ -43,6 +43,24 @@ If Bakery says "This scene has RTX disabled", choose **Always enable**.
   for example `6700`.
 - A Bakery update can put the Nvidia file back. Import this package again after an update.
 
+## Going back to the previous version
+
+Import `BakeryVulkan-AMD-v0.1.0.unitypackage` again. It puts the previous DLL back in the same place.
+Restart Unity afterwards. The log file shows which version ran: "BakeryVulkan 0.2.0" or "BakeryVulkan 0.1.0".
+
+In the git repository, tag `v0.1.0` is the previous version and `v0.2.0` is this one.
+
+## What changed in version 0.2.0
+
+- Vulkan is loaded only from the Windows system folder. A fake `vulkan-1.dll` next to Bakery is ignored.
+- Cached shader files carry a checksum. A damaged one is ignored and rebuilt.
+- Damaged `.ptx` files give an error. Before, some of them could hang the lightmapper.
+- When a shader file is damaged or missing, the bake stops with an error instead of crashing.
+- The cache folder works with non-English Windows user names. If there is no private folder, nothing is cached.
+
+What it does not protect against: the DLL is not signed, and anyone who can write to the Bakery folder
+can replace the DLL itself. The checksums detect damage, not deliberate tampering.
+
 ## Uninstall
 
 Import Bakery's own package again with only `optix.6.0.0.dll` ticked, then delete
@@ -51,7 +69,10 @@ Import Bakery's own package again with only `optix.6.0.0.dll` ticked, then delet
 ## What was tested
 
 Bakery's own unmodified lightmapper was run with this library on a software Vulkan device, because
-no AMD card was available. It has not run on a real AMD GPU or inside Unity yet.
+no AMD card was available. The previous version was confirmed working by its first user. Version 0.2.0 has
+not run on a real AMD GPU or inside Unity yet.
+
+- Version 0.2.0 gives byte-identical files to the previous version in 23 test passes (33 files).
 
 - Bakery's built-in hardware test gives a file identical to the reference that ships with Bakery.
 - Sun, sky, point, spot, area (plain and textured), cookie, cubemap and batched lights, bounce light, AO, cutout shadows
