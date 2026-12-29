@@ -8,4 +8,4 @@ shift
 G=$GLSLANG_NATIVE
 g++ -std=c++17 -g "$@" -Wall -Wno-attributes -Wno-unused-function -I. -I../../source -I"$VULKAN_HEADERS/include" -I"$GLSLANG" -I"$G/include" -o "$OUT" \
     memtest.cpp ../../source/ptx.cpp ../../source/gpu.cpp ../../source/optix6.cpp $G/glslang/libglslang-default-resource-limits.a $G/SPIRV/libSPIRV.a \
-    $G/glslang/libglslang.a $G/glslang/libMachineIndependent.a $G/glslang/libGenericCodeGen.a -ldl -lpthread
+    $G/glslang/libglslang.a $G/glslang/libMachineIndependent.a $G/glslang/libGenericCodeGen.a -static-libstdc++ -ldl -lpthread

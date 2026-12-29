@@ -22,8 +22,12 @@
 // ---------------------------------------------------------------- failing C++ allocations
 static std::atomic<long> gNewLeft{-1}, gNewCount{0};
 static thread_local bool gArmed;       // only on the thread that calls the DLL, not on those of the test GPU driver
+// The driver's own C++ code also ends up here. An exception from there would pass through the C code of the Vulkan
+// loader and leave it locked, so only calls from this program count (libstdc++ is linked in for that reason).
+extern "C" char __executable_start, etext;
 void* operator new(size_t n) {
-    if (gArmed) {
+    char* caller = (char*)__builtin_return_address(0);
+    if (gArmed && caller >= &__executable_start && caller < &etext) {
         gNewCount++;
         if (gNewLeft >= 0 && gNewLeft-- == 0) {
             throw std::bad_alloc();
