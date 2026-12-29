@@ -2,6 +2,7 @@
 // usage: memtest <folder with Bakery's .ptx files> vk <first> <step>     fail the n-th Vulkan call, for n = first, first + step, ...
 //        memtest <folder> new <seed> <cases>                             fail a random memory allocation
 //        memtest <folder> loop <count>                                   repeat without failures and watch the memory use
+//        memtest <folder> terrain <size>                                 a height field with size x size squares
 //        memtest <folder> misuse                                         wrong handles order, sizes, counts and ids
 // Every Vulkan object and memory range is tracked: leaks, double frees, overlaps and use after free are reported.
 // MEMTEST_AMD=1 offers the driver's memory as on a discrete AMD card: a type that the CPU cannot see comes first.
@@ -11,6 +12,7 @@
 #include <dlfcn.h>
 #include <malloc.h>
 #include <atomic>
+#include <cmath>
 #include <map>
 #include <new>
 #include <random>
@@ -19,7 +21,7 @@
 
 // ---------------------------------------------------------------- failing C++ allocations
 static std::atomic<long> gNewLeft{-1}, gNewCount{0};
-static bool gArmed;
+static thread_local bool gArmed;       // only on the thread that calls the DLL, not on those of the test GPU driver
 void* operator new(size_t n) {
     if (gArmed) {
         gNewCount++;
@@ -107,6 +109,7 @@ template <class F> static F real(const char* n) {
     P(vkCreateDescriptorPool, vkDestroyDescriptorPool, VkDescriptorPoolCreateInfo, VkDescriptorPool) \
     P(vkCreateShaderModule, vkDestroyShaderModule, VkShaderModuleCreateInfo, VkShaderModule) \
     P(vkCreatePipelineCache, vkDestroyPipelineCache, VkPipelineCacheCreateInfo, VkPipelineCache) \
+    P(vkCreateQueryPool, vkDestroyQueryPool, VkQueryPoolCreateInfo, VkQueryPool) \
     P(vkCreateCommandPool, vkDestroyCommandPool, VkCommandPoolCreateInfo, VkCommandPool) \
     P(vkCreateAccelerationStructureKHR, vkDestroyAccelerationStructureKHR, VkAccelerationStructureCreateInfoKHR, VkAccelerationStructureKHR)
 #define P(c, d, I, T) CREATE(c, I, T) DESTROY(d, T)
@@ -115,7 +118,8 @@ PAIRS(P)
 
 static VKAPI_ATTR VkResult VKAPI_CALL w_vkAllocateMemory(VkDevice d, const VkMemoryAllocateInfo* i, const VkAllocationCallbacks* a, VkDeviceMemory* o) {
     REAL(vkAllocateMemory);
-    if (failNow("vkAllocateMemory")) {
+    static uint64_t limit = getenv("MEMTEST_LIMIT_MB") ? strtoull(getenv("MEMTEST_LIMIT_MB"), nullptr, 10) << 20 : UINT64_MAX;
+    if (failNow("vkAllocateMemory") || i->allocationSize > limit) {
         memset(o, 0xEE, sizeof(*o));
         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
     }
@@ -230,8 +234,48 @@ static VKAPI_ATTR VkResult VKAPI_CALL w_vkCreateDevice(VkPhysicalDevice p, const
         memset(o, 0xEE, sizeof(*o));
         return VK_ERROR_INITIALIZATION_FAILED;
     }
-    VkResult x = r(p, i, a, o);
+    VkDeviceCreateInfo ci = *i;
+    std::vector<const char*> ext;
+    bool low = false;
+    for (uint32_t k = 0; k < i->enabledExtensionCount; k++) {
+        if (!strcmp(i->ppEnabledExtensionNames[k], "VK_EXT_global_priority")) {
+            low = true;
+        } else {
+            ext.push_back(i->ppEnabledExtensionNames[k]);
+        }
+    }
+    if (low != (i->pQueueCreateInfos->pNext != nullptr)) {
+        PROBLEM("queue priority without its extension, or the other way round");
+    }
+    if (low && !strcmp(getenv("MEMTEST_PRIORITY"), "refuse")) {
+        memset(o, 0xEE, sizeof(*o));
+        return VK_ERROR_NOT_PERMITTED_KHR;
+    }
+    VkDeviceQueueCreateInfo qi = *i->pQueueCreateInfos;     // the test GPU does not know priorities
+    qi.pNext = nullptr;
+    ci.pQueueCreateInfos = &qi;
+    ci.enabledExtensionCount = (uint32_t)ext.size();
+    ci.ppEnabledExtensionNames = ext.data();
+    VkResult x = r(p, &ci, a, o);
     gDev = x == VK_SUCCESS ? *o : nullptr;
+    return x;
+}
+// MEMTEST_PRIORITY=allow or refuse: a driver that offers queue priorities, and grants or refuses the low one
+static VKAPI_ATTR VkResult VKAPI_CALL w_vkEnumerateDeviceExtensionProperties(VkPhysicalDevice p, const char* layer, uint32_t* n, VkExtensionProperties* e) {
+    auto r = (PFN_vkEnumerateDeviceExtensionProperties)realGipa(gInst, "vkEnumerateDeviceExtensionProperties");
+    if (!getenv("MEMTEST_PRIORITY")) {
+        return r(p, layer, n, e);
+    }
+    if (!e) {
+        VkResult x = r(p, layer, n, e);
+        ++*n;
+        return x;
+    }
+    uint32_t have = *n - 1;
+    VkResult x = r(p, layer, &have, e);
+    e[have] = {};
+    strcpy(e[have].extensionName, "VK_EXT_global_priority");
+    *n = have + 1;
     return x;
 }
 static VKAPI_ATTR void VKAPI_CALL w_vkGetPhysicalDeviceMemoryProperties(VkPhysicalDevice p, VkPhysicalDeviceMemoryProperties* m) {
@@ -267,6 +311,7 @@ static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL w_vkGetInstanceProcAddr(VkInstan
     return s == "vkCreateInstance" ? (PFN_vkVoidFunction)w_vkCreateInstance
            : s == "vkCreateDevice" ? (PFN_vkVoidFunction)w_vkCreateDevice
            : s == "vkGetDeviceProcAddr" ? (PFN_vkVoidFunction)w_vkGetDeviceProcAddr
+           : s == "vkEnumerateDeviceExtensionProperties" ? (PFN_vkVoidFunction)w_vkEnumerateDeviceExtensionProperties
            : s == "vkGetPhysicalDeviceMemoryProperties" ? (PFN_vkVoidFunction)w_vkGetPhysicalDeviceMemoryProperties
            : realGipa(i, n);
 }
@@ -300,7 +345,7 @@ int rtGeometrySetPrimitiveCount(H, unsigned); int rtGeometrySetBoundingBoxProgra
 int rtGeometryTrianglesSetAttributeProgram(H, H); int rtGeometryTrianglesSetVertices(H, unsigned, H, size_t, size_t, unsigned);
 int rtGeometryTrianglesSetTriangleIndices(H, H, size_t, size_t, unsigned);
 }
-enum { FLOAT3 = 0x103, FLOAT4 = 0x104, INT1 = 0x115, INT3 = 0x117, UINT3 = 0x11B, UB2 = 0x10A, UB4 = 0x10C, USER = 0x11D };
+enum { FLOAT3 = 0x103, FLOAT4 = 0x104, INT1 = 0x115, INT3 = 0x117, UINT3 = 0x11B, UB2 = 0x10A, UB4 = 0x10C, HALF4 = 0x123, USER = 0x11D };
 
 // Like Bakery, the scenes ignore failed calls and use whatever handle they got.
 static int gErrors;
@@ -353,13 +398,21 @@ struct Scene {
         samplers.push_back(s);
         return s;
     }
+    // the lightmap's points, all facing up, and the picture
+    void surface(const std::vector<float>& pos) {
+        std::vector<uint32_t> up(32 * 32, 0xff80ff80);
+        object("uvpos", buffer(3, FLOAT3, 32, 32, pos.data(), pos.size() * 4));
+        object("uvnormal", buffer(3, UB4, 32, 32, up.data(), up.size() * 4));
+        image = buffer(3, HALF4, 32, 32, nullptr, 0);
+    }
     uint64_t hash() {
         void* p;
         uint64_t h = 14695981039346656037ull;
-        if (rtBufferMap(image, &p)) {
+        ok(rtBufferMap(image, &p));
+        if (!p) {
             return 0;
         }
-        for (size_t i = 0; i < 32 * 32 * 16; i++) {
+        for (size_t i = 0; i < 32 * 32 * 8; i++) {
             h = (h ^ ((uint8_t*)p)[i]) * 1099511628211ull;
         }
         ok(rtBufferUnmap(image));
@@ -380,19 +433,12 @@ struct Scene {
         const int t[] = {0, 1, 2, 0, 2, 3};
         vb = buffer(1, FLOAT3, 4, 0, v, sizeof(v));
         ib = buffer(1, INT3, 2, 0, t, sizeof(t));
-        std::vector<float> pos(32 * 32 * 4), nrm(32 * 32 * 4);
+        std::vector<float> pos(32 * 32 * 3);
         for (int i = 0; i < 32 * 32; i++) {
-            pos[i * 4] = (float)(i % 32) / 4 - 6;
-            pos[i * 4 + 2] = (float)(i / 32) / 4 - 4;
-            pos[i * 4 + 3] = nrm[i * 4 + 1] = 1;
+            pos[i * 3] = (float)(i % 32) / 4 - 6;
+            pos[i * 3 + 2] = (float)(i / 32) / 4 - 4;
         }
-        H user[2];
-        for (int i = 0; i < 2; i++) {
-            user[i] = buffer(3, FLOAT4, 32, 32, i ? nrm.data() : pos.data(), pos.size() * 4);
-        }
-        object("uvpos", user[0]);
-        object("uvnormal", user[1]);
-        image = buffer(3, FLOAT4, 32, 32, nullptr, 0);
+        surface(pos);
         for (const char* n : {"image", "image_HDR"}) {
             object(n, image);
         }
@@ -585,6 +631,105 @@ static void misuse() {
     }
 }
 
+static void terrain(int n) {
+    // the picture must not depend on how the mesh is split
+    Scene t;
+    gErrors = 0;
+    gPeakBytes = 0;
+    ok(rtContextCreate(&t.c));
+    ok(rtContextSetEntryPointCount(t.c, 1));
+    ok(rtContextSetRayTypeCount(t.c, 2));
+    ok(rtContextSetRayGenerationProgram(t.c, 0, t.program("lmSun.ptx", "oxMain")));
+    ok(rtContextSetMissProgram(t.c, 0, t.program("miss.ptx", "oxMain")));
+    auto height = [&](double x, double z) { return (float)(1.2 * std::sin(x * 1.7) * std::cos(z * 1.3) + 0.3 * std::sin(x * 9 + z * 5)); };
+    size_t verts = (size_t)(n + 1) * (n + 1);
+    uint32_t tris = (uint32_t)n * n * 2;
+    void* p;
+    ok(rtBufferCreate(t.c, 1, &t.vb));
+    ok(rtBufferSetFormat(t.vb, FLOAT3));
+    ok(rtBufferSetSize1D(t.vb, verts));
+    ok(rtBufferMap(t.vb, &p));
+    for (size_t i = 0; i < verts; i++) {
+        float* v = (float*)p + i * 3;
+        v[0] = (float)(i % (n + 1)) * 8 / n - 4;
+        v[2] = (float)(i / (n + 1)) * 8 / n - 4;
+        v[1] = height(v[0], v[2]);
+    }
+    ok(rtBufferUnmap(t.vb));
+    ok(rtBufferCreate(t.c, 1, &t.ib));
+    ok(rtBufferSetFormat(t.ib, INT3));
+    ok(rtBufferSetSize1D(t.ib, tris));
+    ok(rtBufferMap(t.ib, &p));
+    int* q = (int*)p;
+    for (int z = 0; z < n; z++) {
+        for (int x = 0; x < n; x++) {
+            int a = z * (n + 1) + x, c = a + n + 1;
+            for (int k : {a, a + 1, c, c, a + 1, c + 1}) {
+                *q++ = k;
+            }
+        }
+    }
+    ok(rtBufferUnmap(t.ib));
+    std::vector<float> pos(32 * 32 * 3);
+    for (int i = 0; i < 32 * 32; i++) {
+        pos[i * 3] = (float)(i % 32) / 4 - 3.9f;
+        pos[i * 3 + 2] = (float)(i / 32) / 4 - 3.9f;
+        pos[i * 3 + 1] = height(pos[i * 3], pos[i * 3 + 2]) + 0.05f;
+    }
+    t.surface(pos);
+    t.object("image", t.image);
+    t.object("image_HDR", t.image);
+    for (const char* s : {"image_Mask", "image_Dir", "rnd_seeds"}) {
+        t.object(s, t.buffer(3, USER, 32, 32, nullptr, 0));
+    }
+    t.object("vertex_buffer", t.vb);
+    t.object("index_buffer", t.ib);
+    H var, mat;
+    ok(rtContextDeclareVariable(t.c, "samples", &var));
+    ok(rtVariableSet1i(var, 1));
+    ok(rtContextDeclareVariable(t.c, "imageEnabled", &var));
+    ok(rtVariableSet1i(var, 4));
+    ok(rtContextDeclareVariable(t.c, "directDir", &var));
+    ok(rtVariableSet3f(var, 0.8f, -0.45f, 0.4f));
+    ok(rtContextDeclareVariable(t.c, "directColor", &var));
+    ok(rtVariableSet3f(var, 1, 0.5f, 0.25f));
+    ok(rtContextDeclareVariable(t.c, "firstAlphaTriangle", &var));
+    ok(rtVariableSet1i(var, getenv("MEMTEST_FIRST_ALPHA") ? atoi(getenv("MEMTEST_FIRST_ALPHA")) : (int)tris));
+    ok(rtMaterialCreate(t.c, &mat));
+    ok(rtMaterialSetAnyHitProgram(mat, 0, t.program("clip_rtx.ptx", "oxMain")));
+    ok(rtMaterialSetAnyHitProgram(mat, 1, t.program("shadow_rtx.ptx", "oxMain")));
+    ok(rtGeometryTrianglesCreate(t.c, &t.tri));
+    ok(rtGeometrySetPrimitiveCount(t.tri, tris));
+    ok(rtGeometryTrianglesSetVertices(t.tri, (unsigned)verts, t.vb, 0, 12, FLOAT3));
+    ok(rtGeometryTrianglesSetTriangleIndices(t.tri, t.ib, 0, 12, INT3));
+    ok(rtGeometryTrianglesSetAttributeProgram(t.tri, t.program("attrib_trimesh.ptx", "interpolate")));
+    ok(rtGeometryGroupCreate(t.c, &t.root));
+    ok(rtGroupSetChildCount(t.root, 1));
+    ok(rtGeometryInstanceCreate(t.c, &t.inst));
+    ok(rtGeometryInstanceSetGeometry(t.inst, t.tri));
+    ok(rtGeometryInstanceSetMaterialCount(t.inst, 1));
+    ok(rtGeometryInstanceSetMaterial(t.inst, 0, mat));
+    ok(rtGroupSetChild(t.root, 0, t.inst));
+    t.object("root", t.root);
+    int before = gErrors;
+    ok(rtContextLaunch2D(t.c, 0, 32, 32));
+    const char* e = "";
+    if (gErrors > before) {
+        rtContextGetErrorString(t.c, 0x502, &e);
+    }
+    uint64_t h = t.hash();
+    float lit = 0;
+    if (!rtBufferMap(t.image, &p)) {
+        // lmSun writes four half floats per pixel, packed
+        for (int i = 0; i < 32 * 32; i++) {
+            lit += ((uint16_t*)p)[i * 4] != 0;
+        }
+        rtBufferUnmap(t.image);
+    }
+    printf("terrain with %u triangles: %d errors, picture %016llx, %.0f%% lit, peak %.0f MB of GPU memory %s\n", tris, gErrors, (unsigned long long)h, lit / 10.24, (double)gPeakBytes / 1048576, e);
+    rtContextDestroy(t.c);
+}
+
 int main(int argc, char** argv) {
     if (argc < 3 || chdir(argv[1])) {
         printf("see the first lines of memtest.cpp\n");
@@ -638,6 +783,8 @@ int main(int argc, char** argv) {
             }
         }
         (void)first;
+    } else if (mode == "terrain") {
+        terrain((int)arg(3, 1024));
     } else if (mode == "misuse") {
         misuse();
     }

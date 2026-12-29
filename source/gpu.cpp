@@ -294,6 +294,9 @@ Gpu::Gpu(const GpuDeviceInfo& d) : Gpu() {
             memoryBudget = true;
             ext.push_back("VK_EXT_memory_budget");
         }
+        if (!strcmp(e.extensionName, "VK_EXT_global_priority")) {
+            lowPriority = true;
+        }
     }
     VkDeviceCreateInfo ci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
     ci.pNext = &f.f2;
@@ -301,7 +304,27 @@ Gpu::Gpu(const GpuDeviceInfo& d) : Gpu() {
     ci.pQueueCreateInfos = &qi;
     ci.enabledExtensionCount = (uint32_t)ext.size();
     ci.ppEnabledExtensionNames = ext.data();
-    vkMake(vkCreateDevice, d.phys, ci, dev, "vkCreateDevice");
+    if (lowPriority) {
+        // let the desktop go first; not every driver allows this, and baking works without it
+        VkDeviceQueueGlobalPriorityCreateInfoKHR gp{VK_STRUCTURE_TYPE_DEVICE_QUEUE_GLOBAL_PRIORITY_CREATE_INFO_KHR};
+        gp.globalPriority = VK_QUEUE_GLOBAL_PRIORITY_LOW_KHR;
+        std::vector<const char*> more = ext;
+        more.push_back("VK_EXT_global_priority");
+        ci.enabledExtensionCount = (uint32_t)more.size();
+        ci.ppEnabledExtensionNames = more.data();
+        qi.pNext = &gp;
+        VkDevice h = VK_NULL_HANDLE;
+        lowPriority = vkCreateDevice(d.phys, &ci, nullptr, &h) == VK_SUCCESS;
+        if (lowPriority) {
+            dev = h;
+        }
+        qi.pNext = nullptr;
+        ci.enabledExtensionCount = (uint32_t)ext.size();
+        ci.ppEnabledExtensionNames = ext.data();
+    }
+    if (!dev) {
+        vkMake(vkCreateDevice, d.phys, ci, dev, "vkCreateDevice");
+    }
 #define X(n) n = (PFN_##n)vkGetDeviceProcAddr(dev, #n); if (!n) { throw std::runtime_error("missing Vulkan function " #n); }
     VK_FUNCS(X)
 #undef X
@@ -311,9 +334,12 @@ Gpu::Gpu(const GpuDeviceInfo& d) : Gpu() {
     VkPhysicalDeviceVulkan12Properties p12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES};
     VkPhysicalDeviceAccelerationStructurePropertiesKHR ap{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_PROPERTIES_KHR};
     ap.pNext = &p12;
+    VkPhysicalDeviceMaintenance3Properties p3{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_3_PROPERTIES};
+    p12.pNext = &p3;
     VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
     p2.pNext = &ap;
     vkGetPhysicalDeviceProperties2(d.phys, &p2);
+    maxAllocation = p3.maxMemoryAllocationSize;
     maxImage2D = p2.properties.limits.maxImageDimension2D;
     maxImageCube = p2.properties.limits.maxImageDimensionCube;
     scratchAlign = std::max(1u, ap.minAccelerationStructureScratchOffsetAlignment);
@@ -353,11 +379,14 @@ void Gpu::savePipelineCache() {
     if (vkGetPipelineCacheData(dev, pcache, &n, nullptr) != VK_SUCCESS || !n) {
         return;
     }
-    std::vector<char> b(n);
-    if (vkGetPipelineCacheData(dev, pcache, &n, b.data()) != VK_SUCCESS) {
-        return;
+    try {
+        std::vector<char> b(n);
+        if (vkGetPipelineCacheData(dev, pcache, &n, b.data()) == VK_SUCCESS) {
+            writeCache(L"pipelines2.bin", pcacheKey, b.data(), n);
+        }
+    } catch (std::exception&) {
+        // only a cache; this runs while the context is being closed, where an exception would end the program
     }
-    writeCache(L"pipelines2.bin", pcacheKey, b.data(), n);
 }
 
 Gpu::~Gpu() {
@@ -402,6 +431,19 @@ uint32_t Gpu::memType(uint32_t bits, VkMemoryPropertyFlags want, VkMemoryPropert
     throw std::runtime_error("no suitable memory type");
 }
 
+void Gpu::allocateMemory(const VkMemoryAllocateInfo& info, VkDeviceMemory& mem) {
+    VkDeviceMemory m = VK_NULL_HANDLE;
+    VkResult r = vkAllocateMemory(dev, &info, nullptr, &m);
+    if (r != VK_SUCCESS) {
+        char b[256];
+        snprintf(b, sizeof(b), "out of GPU memory: a block of %llu MB was refused (Vulkan error %d). Baking uses %llu MB now, %llu MB are free, one block can have %llu MB",
+                 (unsigned long long)(info.allocationSize >> 20), (int)r, (unsigned long long)(used >> 20), (unsigned long long)(availableMemory() >> 20), (unsigned long long)(maxAllocation >> 20));
+        throw GpuError(b, r);
+    }
+    used += info.allocationSize;
+    mem = m;
+}
+
 Allocation Gpu::alloc(const VkMemoryRequirements& r, uint32_t type, bool image) {
     const VkDeviceSize kBlock = 64 << 20;
     VkMemoryAllocateFlagsInfo fl{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO};
@@ -414,7 +456,7 @@ Allocation Gpu::alloc(const VkMemoryRequirements& r, uint32_t type, bool image) 
     bool mappable = memProps.memoryTypes[type].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
     if (r.size > kBlock / 4 || mappable) {
         ai.allocationSize = r.size;
-        vkMake(vkAllocateMemory, dev, ai, a.mem, "allocating GPU memory");
+        allocateMemory(ai, a.mem);
         return a;
     }
     auto& list = blocks[type * 2 + (image ? 1 : 0)];
@@ -426,12 +468,13 @@ Allocation Gpu::alloc(const VkMemoryRequirements& r, uint32_t type, bool image) 
                 if (o + r.size > e) {
                     continue;
                 }
-                b->freeRanges.erase(it);
-                if (o > s) {
-                    b->freeRanges[s] = o - s;
-                }
                 if (e > o + r.size) {
-                    b->freeRanges[o + r.size] = e - o - r.size;
+                    b->freeRanges[o + r.size] = e - o - r.size;     // first, because this can run out of memory
+                }
+                if (o > s) {
+                    it->second = o - s;
+                } else {
+                    b->freeRanges.erase(it);
                 }
                 a.mem = b->mem;
                 a.offset = o;
@@ -439,12 +482,18 @@ Allocation Gpu::alloc(const VkMemoryRequirements& r, uint32_t type, bool image) 
                 return a;
             }
         }
-        std::unique_ptr<MemBlock> nb(new MemBlock);
-        ai.allocationSize = kBlock;
-        vkMake(vkAllocateMemory, dev, ai, nb->mem, "allocating GPU memory");
-        nb->size = kBlock;
-        nb->freeRanges[0] = kBlock;
-        list.push_back(std::move(nb));
+        // the list owns the block before it gets GPU memory, so that nothing is lost on an error
+        list.push_back(std::unique_ptr<MemBlock>(new MemBlock));
+        try {
+            MemBlock& nb = *list.back();
+            nb.size = kBlock;
+            nb.freeRanges[0] = kBlock;
+            ai.allocationSize = kBlock;
+            allocateMemory(ai, nb.mem);
+        } catch (...) {
+            list.pop_back();
+            throw;
+        }
     }
     throw std::runtime_error("allocator");
 }
@@ -455,9 +504,16 @@ void Gpu::release(Allocation& a) {
     }
     if (!a.block) {
         vkFreeMemory(dev, a.mem, nullptr);
+        used -= a.size;
     } else {
         auto& f = a.block->freeRanges;
-        auto it = f.emplace(a.offset, a.size).first;
+        std::map<VkDeviceSize, VkDeviceSize>::iterator it;
+        try {
+            it = f.emplace(a.offset, a.size).first;
+        } catch (std::bad_alloc&) {
+            a = Allocation();       // this also runs in destructors; the space is freed with the whole block
+            return;
+        }
         auto nx = std::next(it);
         if (nx != f.end() && it->first + it->second == nx->first) {
             it->second += nx->second;
@@ -505,6 +561,7 @@ GpuBuffer Gpu::createBuffer(VkDeviceSize size, VkBufferUsageFlags usage, Kind ki
 
 void Gpu::destroy(GpuBuffer& b) {
     if (b.buf) {
+        pending.erase(std::remove_if(pending.begin(), pending.end(), [&](const Pending& p) { return p.buf == b.buf; }), pending.end());
         vkDestroyBuffer(dev, b.buf, nullptr);
         release(b.mem);
     }
@@ -516,7 +573,32 @@ VkCommandBuffer Gpu::begin() {
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     vkCheck(vkResetCommandBuffer(cmd, 0), "vkResetCommandBuffer");
     vkCheck(vkBeginCommandBuffer(cmd, &bi), "vkBeginCommandBuffer");
+    if (!pending.empty()) {
+        for (const Pending& p : pending) {
+            vkCmdUpdateBuffer(cmd, p.buf, 0, p.data.size() * 4, p.data.data());
+        }
+        VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        mb.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
+    }
     return cmd;
+}
+
+void Gpu::update(const GpuBuffer& dst, const std::vector<uint32_t>& data) {
+    pending.erase(std::remove_if(pending.begin(), pending.end(), [&](const Pending& p) { return p.buf == dst.buf; }), pending.end());
+    if (data.size() * 4 > 65536) {
+        upload(dst, data.data(), data.size() * 4);      // the limit of vkCmdUpdateBuffer
+    } else if (!data.empty()) {
+        pending.push_back({dst.buf, data});
+    }
+}
+
+double nowMs() {
+    LARGE_INTEGER f, t;
+    QueryPerformanceFrequency(&f);
+    QueryPerformanceCounter(&t);
+    return 1000.0 * (double)t.QuadPart / (double)f.QuadPart;
 }
 
 void Gpu::submit() {
@@ -530,8 +612,14 @@ void Gpu::submit() {
     si.commandBufferCount = 1;
     si.pCommandBuffers = &cmd;
     vkCheck(vkResetFences(dev, 1, &fence), "vkResetFences");
+    double t0 = nowMs();
     vkCheck(vkQueueSubmit(queue, 1, &si, fence), "submitting GPU work");
     vkCheck(vkWaitForFences(dev, 1, &fence, VK_TRUE, UINT64_MAX), "waiting for the GPU");
+    double ms = nowMs() - t0;
+    pending.clear();
+    submissions++;
+    gpuMs += ms;
+    longestMs = std::max(longestMs, ms);
 }
 
 void Gpu::upload(const GpuBuffer& dst, const void* src, VkDeviceSize size, VkDeviceSize offset) {

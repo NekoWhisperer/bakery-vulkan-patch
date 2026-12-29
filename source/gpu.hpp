@@ -17,11 +17,12 @@
     X(vkCreateImageView) X(vkDestroyImageView) X(vkCreateSampler) X(vkDestroySampler) X(vkCmdCopyBufferToImage) \
     X(vkCreateDescriptorSetLayout) X(vkDestroyDescriptorSetLayout) X(vkCreatePipelineLayout) X(vkDestroyPipelineLayout) X(vkCreateDescriptorPool) \
     X(vkDestroyDescriptorPool) X(vkAllocateDescriptorSets) X(vkUpdateDescriptorSets) X(vkCreateShaderModule) X(vkDestroyShaderModule) \
-    X(vkCreateComputePipelines) X(vkDestroyPipeline) X(vkCmdBindPipeline) X(vkCmdBindDescriptorSets) X(vkCmdPushConstants) X(vkCmdDispatch) \
+    X(vkCreateComputePipelines) X(vkDestroyPipeline) X(vkCmdBindPipeline) X(vkCmdBindDescriptorSets) X(vkCmdUpdateBuffer) X(vkCmdPushConstants) X(vkCmdDispatch) \
     X(vkCreatePipelineCache) X(vkGetPipelineCacheData) X(vkDestroyPipelineCache) X(vkDeviceWaitIdle) X(vkDestroyDevice) X(vkDestroyCommandPool) \
     X(vkDestroyFence) X(vkInvalidateMappedMemoryRanges) X(vkFlushMappedMemoryRanges) \
     X(vkCreateAccelerationStructureKHR) X(vkDestroyAccelerationStructureKHR) X(vkGetAccelerationStructureBuildSizesKHR) \
-    X(vkCmdBuildAccelerationStructuresKHR) X(vkGetAccelerationStructureDeviceAddressKHR)
+    X(vkCmdBuildAccelerationStructuresKHR) X(vkGetAccelerationStructureDeviceAddressKHR) X(vkCmdWriteAccelerationStructuresPropertiesKHR) \
+    X(vkCmdCopyAccelerationStructureKHR) X(vkCreateQueryPool) X(vkDestroyQueryPool) X(vkCmdResetQueryPool) X(vkGetQueryPoolResults)
 
 #define VK_INST_FUNCS(X) \
     X(vkEnumeratePhysicalDevices) X(vkGetPhysicalDeviceProperties) X(vkGetPhysicalDeviceProperties2) X(vkGetPhysicalDeviceFeatures2) \
@@ -87,12 +88,22 @@ struct Gpu {
     uint32_t scratchAlign = 256;
     bool floatControls = false;
     bool memoryBudget = false;
+    bool lowPriority = false;                           // the driver lets other programs go first
     bool pcacheDirty = false;
     bool loaded = false;                                // the device functions are usable
     uint32_t maxImage2D = 0, maxImageCube = 0;
+    uint64_t maxAllocation = 0;                         // largest single allocation, 2 GB with AMD's own driver
+    uint64_t used = 0;                                  // bytes allocated at the moment
     uint64_t pcacheKey = 0;
     std::map<uint32_t, std::vector<std::unique_ptr<MemBlock>>> blocks;  // key: memory type * 2 + isImage
     GpuBuffer upBuf, downBuf;
+    struct Pending {
+        VkBuffer buf;
+        std::vector<uint32_t> data;
+    };
+    std::vector<Pending> pending;                       // small writes that go along with the next submission
+    uint64_t submissions = 0;
+    double gpuMs = 0, longestMs = 0;                    // for the summary in the log
 
     static std::vector<GpuDeviceInfo>& devices();       // enumerates once
     Gpu() {}
@@ -103,11 +114,13 @@ struct Gpu {
     uint32_t memType(uint32_t bits, VkMemoryPropertyFlags want, VkMemoryPropertyFlags prefer);
     Allocation alloc(const VkMemoryRequirements& r, uint32_t type, bool image);
     void release(Allocation& a);
+    void allocateMemory(const VkMemoryAllocateInfo& info, VkDeviceMemory& mem);
     enum Kind { Local, Upload, Readback };
     GpuBuffer createBuffer(VkDeviceSize size, VkBufferUsageFlags usage, Kind kind);
     void destroy(GpuBuffer& b);
     VkCommandBuffer begin();
     void submit();                                      // submits and waits
+    void update(const GpuBuffer& dst, const std::vector<uint32_t>& data);     // takes effect with the next submission
     void upload(const GpuBuffer& dst, const void* src, VkDeviceSize size, VkDeviceSize offset = 0);
     void download(const GpuBuffer& src, void* dst, VkDeviceSize size, VkDeviceSize offset = 0);
     uint64_t availableMemory();
@@ -128,6 +141,7 @@ struct ScopedBuffer {
 };
 
 void vkCheck(VkResult r, const char* what);
+double nowMs();
 
 // Creates a Vulkan object. The handle is only stored on success: after a failed call its value is undefined.
 template <class F, class D, class I, class T> void vkMake(F create, D dev, const I& info, T& out, const char* what) {

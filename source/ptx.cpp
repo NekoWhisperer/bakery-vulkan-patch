@@ -1863,8 +1863,8 @@ struct Linker {
         f += "rayQueryInitializeEXT(" + rq + ",TL," + flags + ",0xff,o,max(tmin,0.0),d,max(tmax,max(tmin,0.0)));\n";
         f += "while(rayQueryProceedEXT(" + rq + ")){\n";
         if ((anyTri && anyAh) || anyBox) {
-            f += "uint prim=uint(rayQueryGetIntersectionPrimitiveIndexEXT(" + rq + ",false));\n";
             f += "giRec=V.v[8]+uint(rayQueryGetIntersectionInstanceCustomIndexEXT(" + rq + ",false))*V.v[9];uint kind=V.v[giRec];\n";
+            f += "uint prim=V.v[giRec+1u]+uint(rayQueryGetIntersectionPrimitiveIndexEXT(" + rq + ",false));\n";
             if (anyTri && anyAh) {
                 f += "if(rayQueryGetIntersectionTypeEXT(" + rq + ",false)==gl_RayQueryCandidateIntersectionTriangleEXT){\n";
                 f += "curT=rayQueryGetIntersectionTEXT(" + rq + ",false);bary=rayQueryGetIntersectionBarycentricsEXT(" + rq + ",false);\n" + tri + "}\n";
@@ -1876,8 +1876,9 @@ struct Linker {
         f += "}\nuint ct=rayQueryGetIntersectionTypeEXT(" + rq + ",true);\n";
         f += "if(ct==gl_RayQueryCommittedIntersectionNoneEXT){\ncurT=tmax;" + miss + "}else{\n";
         if (anyCh) {
-            f += "uint prim=uint(rayQueryGetIntersectionPrimitiveIndexEXT(" + rq + ",true));curT=rayQueryGetIntersectionTEXT(" + rq + ",true);\n";
+            f += "curT=rayQueryGetIntersectionTEXT(" + rq + ",true);\n";
             f += "giRec=V.v[8]+uint(rayQueryGetIntersectionInstanceCustomIndexEXT(" + rq + ",true))*V.v[9];uint kind=V.v[giRec];\n";
+            f += "uint prim=V.v[giRec+1u]+uint(rayQueryGetIntersectionPrimitiveIndexEXT(" + rq + ",true));\n";
             f += "if(ct==gl_RayQueryCommittedIntersectionTriangleEXT){bary=rayQueryGetIntersectionBarycentricsEXT(" + rq + ",true);\n" + chTri + "}\n";
             if (anyBox) {
                 f += "else{" + chBox + "}\n";
@@ -1904,7 +1905,7 @@ struct Linker {
             global(m);
         }
         out.instanceBase = w;
-        uint32_t g = 1;
+        uint32_t g = 2;             // kind, index of the first primitive
         auto inst = [&](const ProgramRef& p) {
             if (p && !out.instanceRecords.count(p.get())) {
                 out.instanceRecords[p.get()] = g;

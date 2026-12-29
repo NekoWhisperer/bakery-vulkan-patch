@@ -12,7 +12,7 @@
 #include <set>
 #include <sstream>
 
-static const char* kVersion = "0.2.0";
+static const char* kVersion = "0.3.0";
 typedef size_t RTsize;
 enum RTresult {
     RT_SUCCESS = 0, RT_ERROR_INVALID_CONTEXT = 0x500, RT_ERROR_INVALID_VALUE = 0x501, RT_ERROR_MEMORY_ALLOCATION_FAILED = 0x502,
@@ -166,11 +166,22 @@ struct Pipeline {
     LinkOutput link;
     VkPipeline pipe = VK_NULL_HANDLE;
     double msPerPixel = 0;          // measured cost, used to size dispatches
+    double maxPixels = 256;       // most pixels in the next submission
+};
+
+// Drivers limit the size of a single memory block, so a large mesh becomes several structures.
+struct Blas {
+    uint32_t first;                 // index of the first primitive
+    AccelStruct as;
 };
 
 struct Scene {
+    struct Part {
+        uint32_t instance, first;   // index into instances, index of the first primitive
+    };
+    std::vector<Part> parts;        // one per instance in the top level structure
     std::vector<Instance*> instances;
-    std::map<GeometryBase*, AccelStruct> blas;
+    std::map<GeometryBase*, std::vector<Blas>> blas;
     std::map<GeometryBase*, std::pair<uint64_t, uint64_t>> blasVersion;
     AccelStruct tlas;
     bool valid = false;
@@ -196,9 +207,14 @@ struct Ctx : Obj {
     VkDescriptorSet set = VK_NULL_HANDLE;
     uint32_t descTex = 0;
     uint64_t launches = 0;
+    uint32_t partSize = 500000;    // triangles in one ray tracing structure
 
     explicit Ctx(const GpuDeviceInfo& d) : Obj(T_CONTEXT, nullptr), gpu(d) {
         ctx = this;
+        char b[16];
+        if (GetEnvironmentVariableA("BAKERYVK_PART", b, sizeof(b)) - 1u < sizeof(b) - 1) {      // for tests
+            partSize = std::max(1, atoi(b));
+        }
         sink = gpu.createBuffer(4096, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, Gpu::Local);
         try {
             vkCmdFillBuffer(gpu.begin(), sink.buf, 0, VK_WHOLE_SIZE, 0);
@@ -239,6 +255,13 @@ struct Ctx : Obj {
         a = AccelStruct();
     }
 
+    void freeBlas(std::vector<Blas>& list) {
+        for (Blas& b : list) {
+            freeAs(b.as);
+        }
+        list.clear();
+    }
+
     void freeDescriptors() {
         vkDestroyDescriptorPool(gpu.dev, descPool, nullptr);
         vkDestroyPipelineLayout(gpu.dev, pipeLayout, nullptr);
@@ -262,7 +285,7 @@ struct Ctx : Obj {
         freeDescriptors();
         for (auto& s : scenes) {
             for (auto& b : s.second.blas) {
-                freeAs(b.second);
+                freeBlas(b.second);
             }
             freeAs(s.second.tlas);
         }
@@ -621,6 +644,8 @@ struct Ctx : Obj {
         return p;
     }
 
+    double shaderMs = 0, sceneMs = 0, startMs = nowMs();       // for the summary in the log
+
     Pipeline* getPipeline(const LinkInput& in) {
         // ProgramInfo objects are unique per (file, entry) and live as long as the context
         std::ostringstream k;
@@ -640,12 +665,16 @@ struct Ctx : Obj {
         auto it = pipelines.find(k.str());
         if (it == pipelines.end()) {
             std::unique_ptr<Pipeline> n(new Pipeline);
+            double t0 = nowMs();
             n->link = linkPrograms(in);
+            shaderMs += nowMs() - t0;
             it = pipelines.emplace(k.str(), std::move(n)).first;
         }
         Pipeline* p = it->second.get();
         if (!p->pipe) {
+            double t0 = nowMs();
             p->pipe = compile(p->link.glsl);
+            shaderMs += nowMs() - t0;
         }
         return p;
     }
@@ -713,30 +742,15 @@ struct Ctx : Obj {
     }
 
     // ---- acceleration structures
-    AccelStruct buildAs(VkAccelerationStructureTypeKHR type, const VkAccelerationStructureGeometryKHR& g, uint32_t count) {
-        VkAccelerationStructureBuildGeometryInfoKHR bi{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR};
-        bi.type = type;
-        bi.flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR;
-        bi.mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
-        bi.geometryCount = 1;
-        bi.pGeometries = &g;
-        VkAccelerationStructureBuildSizesInfoKHR sz{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR};
-        vkGetAccelerationStructureBuildSizesKHR(gpu.dev, VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR, &bi, &count, &sz);
-        ScopedBuffer scratch(gpu, sz.buildScratchSize + gpu.scratchAlign, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, Gpu::Local);
+    AccelStruct createAs(VkAccelerationStructureTypeKHR type, VkDeviceSize size) {
         AccelStruct a;
-        a.buf = gpu.createBuffer(sz.accelerationStructureSize, VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR, Gpu::Local);
+        a.buf = gpu.createBuffer(size, VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR, Gpu::Local);
+        VkAccelerationStructureCreateInfoKHR ci{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR};
+        ci.buffer = a.buf.buf;
+        ci.size = size;
+        ci.type = type;
         try {
-            VkAccelerationStructureCreateInfoKHR ci{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR};
-            ci.buffer = a.buf.buf;
-            ci.size = sz.accelerationStructureSize;
-            ci.type = type;
             vkMake(vkCreateAccelerationStructureKHR, gpu.dev, ci, a.as, "creating the ray tracing structure");
-            bi.dstAccelerationStructure = a.as;
-            bi.scratchData.deviceAddress = (scratch.b.addr + gpu.scratchAlign - 1) / gpu.scratchAlign * gpu.scratchAlign;
-            VkAccelerationStructureBuildRangeInfoKHR rg{count, 0, 0, 0};
-            const VkAccelerationStructureBuildRangeInfoKHR* prg = &rg;
-            vkCmdBuildAccelerationStructuresKHR(gpu.begin(), 1, &bi, &prg);
-            gpu.submit();
         } catch (...) {
             freeAs(a);
             throw;
@@ -744,6 +758,64 @@ struct Ctx : Obj {
         VkAccelerationStructureDeviceAddressInfoKHR ai{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR};
         ai.accelerationStructure = a.as;
         a.addr = vkGetAccelerationStructureDeviceAddressKHR(gpu.dev, &ai);
+        return a;
+    }
+
+    // offset: where the first primitive starts, in bytes
+    AccelStruct buildAs(VkAccelerationStructureTypeKHR type, const VkAccelerationStructureGeometryKHR& g, uint32_t count, uint32_t offset = 0, bool compact = false) {
+        VkAccelerationStructureBuildGeometryInfoKHR bi{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR};
+        bi.type = type;
+        bi.flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR | (compact ? VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_COMPACTION_BIT_KHR : 0);
+        bi.mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
+        bi.geometryCount = 1;
+        bi.pGeometries = &g;
+        VkAccelerationStructureBuildSizesInfoKHR sz{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR};
+        vkGetAccelerationStructureBuildSizesKHR(gpu.dev, VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR, &bi, &count, &sz);
+        AccelStruct a, small;
+        VkQueryPool query = VK_NULL_HANDLE;
+        try {
+            a = createAs(type, sz.accelerationStructureSize);
+            {
+                ScopedBuffer scratch(gpu, sz.buildScratchSize + gpu.scratchAlign, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, Gpu::Local);
+                bi.dstAccelerationStructure = a.as;
+                bi.scratchData.deviceAddress = (scratch.b.addr + gpu.scratchAlign - 1) / gpu.scratchAlign * gpu.scratchAlign;
+                VkAccelerationStructureBuildRangeInfoKHR rg{count, offset, 0, 0};
+                const VkAccelerationStructureBuildRangeInfoKHR* prg = &rg;
+                vkCmdBuildAccelerationStructuresKHR(gpu.begin(), 1, &bi, &prg);
+                gpu.submit();
+            }
+            if (!compact) {
+                return a;
+            }
+            VkQueryPoolCreateInfo qi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+            qi.queryType = VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR;
+            qi.queryCount = 1;
+            vkMake(vkCreateQueryPool, gpu.dev, qi, query, "vkCreateQueryPool");
+            VkCommandBuffer cmd = gpu.begin();
+            vkCmdResetQueryPool(cmd, query, 0, 1);
+            vkCmdWriteAccelerationStructuresPropertiesKHR(cmd, 1, &a.as, qi.queryType, query, 0);
+            gpu.submit();
+            VkDeviceSize size = 0;
+            vkCheck(vkGetQueryPoolResults(gpu.dev, query, 0, 1, sizeof(size), &size, sizeof(size), VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT), "vkGetQueryPoolResults");
+            vkDestroyQueryPool(gpu.dev, query, nullptr);
+            query = VK_NULL_HANDLE;
+            if (size && size < sz.accelerationStructureSize) {
+                small = createAs(type, size);
+                VkCopyAccelerationStructureInfoKHR ci{VK_STRUCTURE_TYPE_COPY_ACCELERATION_STRUCTURE_INFO_KHR};
+                ci.src = a.as;
+                ci.dst = small.as;
+                ci.mode = VK_COPY_ACCELERATION_STRUCTURE_MODE_COMPACT_KHR;
+                vkCmdCopyAccelerationStructureKHR(gpu.begin(), &ci);
+                gpu.submit();
+                freeAs(a);
+                a = small;
+            }
+        } catch (...) {
+            vkDestroyQueryPool(gpu.dev, query, nullptr);
+            freeAs(small);
+            freeAs(a);
+            throw;
+        }
         return a;
     }
 
@@ -765,7 +837,8 @@ struct Ctx : Obj {
         }
     }
 
-    AccelStruct buildBlas(Instance* gi) {
+    // Finished parts are in the list even if a later one fails.
+    void buildBlas(Instance* gi, std::vector<Blas>& out) {
         GeometryBase* g = gi->geom;
         VkAccelerationStructureGeometryKHR ag{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR};
         // light filters multiply their colour in the any-hit program, so each triangle must be reported only once
@@ -796,7 +869,24 @@ struct Ctx : Obj {
                 t.indexType = VK_INDEX_TYPE_UINT32;
                 t.indexData.deviceAddress = g->ib->gpu.addr + g->ioff;
             }
-            return buildAs(VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR, ag, g->prims);
+            uint32_t bytesPerTriangle = g->ib ? 12 : (uint32_t)stride * 3;
+            uint32_t part = std::min<uint32_t>(partSize, UINT32_MAX / bytesPerTriangle);
+            bool compact = g->prims >= std::min(part, 262144u);
+            for (uint64_t first = 0; first == 0 || first < g->prims; first += part) {
+                uint32_t n = (uint32_t)std::min<uint64_t>(part, g->prims - first);
+                VkAccelerationStructureGeometryKHR pg = ag;
+                (g->ib ? pg.geometry.triangles.indexData : pg.geometry.triangles.vertexData).deviceAddress += first * bytesPerTriangle;
+                out.reserve(out.size() + 1);
+                out.push_back({(uint32_t)first, buildAs(VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR, pg, n, 0, compact)});
+            }
+            if (compact) {
+                uint64_t total = 0;
+                for (Blas& b : out) {
+                    total += b.as.buf.size;
+                }
+                logf("mesh with %u triangles: %u part(s), %llu MB; %llu MB of GPU memory in use", g->prims, (unsigned)out.size(), (unsigned long long)(total >> 20), (unsigned long long)(gpu.used >> 20));
+            }
+            return;
         }
         if (!g->bbox) {
             throw std::runtime_error("custom geometry without a bounding box program");
@@ -820,7 +910,8 @@ struct Ctx : Obj {
         ag.geometry.aabbs.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_AABBS_DATA_KHR;
         ag.geometry.aabbs.data.deviceAddress = boxes.b.addr;
         ag.geometry.aabbs.stride = 24;
-        return buildAs(VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR, ag, g->prims);
+        out.reserve(1);
+        out.push_back({0, buildAs(VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR, ag, g->prims)});
     }
 
     Scene& ensureScene(Group* root) {
@@ -834,9 +925,7 @@ struct Ctx : Obj {
         if (!dirty) {
             return s;
         }
-        if (list.size() > (1u << 24)) {
-            throw std::runtime_error("too many geometry instances");
-        }
+        double t0 = nowMs();
         s.valid = false;
         s.instances = list;
         std::set<GeometryBase*> used;
@@ -852,10 +941,10 @@ struct Ctx : Obj {
                 continue;
             }
             // every structure stays owned by the scene, so that nothing is lost if a build fails half-way
-            AccelStruct& slot = s.blas[g];
-            freeAs(slot);
+            std::vector<Blas>& slot = s.blas[g];
+            freeBlas(slot);
             s.blasVersion.erase(g);
-            slot = buildBlas(gi);
+            buildBlas(gi, slot);
             s.blasVersion[g] = ver;
         }
         for (auto it = s.blas.begin(); it != s.blas.end();) {
@@ -863,19 +952,30 @@ struct Ctx : Obj {
                 ++it;
                 continue;
             }
-            freeAs(it->second);
+            freeBlas(it->second);
             s.blasVersion.erase(it->first);
             it = s.blas.erase(it);
         }
-        std::vector<VkAccelerationStructureInstanceKHR> inst(std::max<size_t>(list.size(), 1));
+        s.parts.clear();
+        std::vector<VkDeviceAddress> addr;
         for (size_t i = 0; i < list.size(); i++) {
+            for (Blas& b : s.blas[list[i]->geom]) {
+                s.parts.push_back({(uint32_t)i, b.first});
+                addr.push_back(b.as.addr);
+            }
+        }
+        if (addr.size() > (1u << 24)) {
+            throw std::runtime_error("too many geometry instances");
+        }
+        std::vector<VkAccelerationStructureInstanceKHR> inst(std::max<size_t>(addr.size(), 1));
+        for (size_t i = 0; i < addr.size(); i++) {
             auto& x = inst[i];
             x = {};
             x.transform.matrix[0][0] = x.transform.matrix[1][1] = x.transform.matrix[2][2] = 1;
             x.instanceCustomIndex = (uint32_t)i;
             x.mask = 0xff;
             x.flags = VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR;
-            x.accelerationStructureReference = s.blas[list[i]->geom].addr;
+            x.accelerationStructureReference = addr[i];
         }
         ScopedBuffer ib(gpu, inst.size() * sizeof(inst[0]), VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR | VK_BUFFER_USAGE_TRANSFER_DST_BIT, Gpu::Local);
         gpu.upload(ib.b, inst.data(), inst.size() * sizeof(inst[0]));
@@ -884,8 +984,9 @@ struct Ctx : Obj {
         ag.geometry.instances.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_INSTANCES_DATA_KHR;
         ag.geometry.instances.data.deviceAddress = ib.b.addr;
         freeAs(s.tlas);
-        s.tlas = buildAs(VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR, ag, (uint32_t)list.size());
+        s.tlas = buildAs(VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR, ag, (uint32_t)addr.size());
         s.valid = true;
+        sceneMs += nowMs() - t0;
         return s;
     }
 
@@ -919,35 +1020,36 @@ struct Ctx : Obj {
         v[9] = p->link.instanceStride;
     }
 
+    std::map<GpuBuffer*, std::vector<uint32_t>> sent;
+
     void put(GpuBuffer& b, const std::vector<uint32_t>& v) {
         size_t n = v.size() * 4;
+        std::vector<uint32_t>& last = sent[&b];
+        if (b.buf && last == v) {
+            return;
+        }
+        last.clear();
         if (b.size < n || !b.buf) {
             gpu.destroy(b);
             b = gpu.createBuffer(std::max<size_t>(n * 2, 4096), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, Gpu::Local);
         }
-        gpu.upload(b, v.data(), n);
+        gpu.update(b, v);
+        last = v;
     }
 
     void setVars(const std::vector<uint32_t>& v) {
         put(varBuf, v);
     }
 
-    static double nowMs() {
-        LARGE_INTEGER f, t;
-        QueryPerformanceFrequency(&f);
-        QueryPerformanceCounter(&t);
-        return 1000.0 * (double)t.QuadPart / (double)f.QuadPart;
-    }
-
     void dispatch(Pipeline* p, uint32_t w, uint32_t h, uint32_t extra) {
-        // Windows resets the GPU driver when one submission runs for about two seconds, so launches are cut into
-        // tiles whose size follows the measured speed.
-        const double kTarget = 150;
+        // The desktop and other programs only get the GPU between submissions, and Windows resets the driver when one
+        // runs for about two seconds. So launches are cut into tiles of about one frame, sized by the measured speed.
+        const double kTarget = 16;
         uint32_t x = 0, y = 0, rowH = 0;
         uint64_t total = (uint64_t)w * h;
         while (total && y < h) {
-            double budget = p->msPerPixel > 0 ? kTarget / p->msPerPixel : 4096;
-            budget = std::min(std::max(budget, 64.0), 1e9);
+            double budget = p->msPerPixel > 0 ? kTarget / p->msPerPixel : 256;
+            budget = std::max(std::min(budget, p->maxPixels), 64.0);
             uint32_t tw, th;
             if (x == 0) {
                 if (budget >= w) {
@@ -974,7 +1076,10 @@ struct Ctx : Obj {
             double ms = nowMs() - t0;
             double px = (double)std::min(tw, w - x) * std::min(th, h - y);
             // costs vary a lot between tiles, so react to slow ones at once and to fast ones gradually
-            double per = ms / px;
+            // the first pixels can be unusually cheap, so the size grows in steps
+            p->maxPixels = std::min(std::max(p->maxPixels, px * 8), 1e9);
+            // very short ones mostly measure the submission itself
+            double per = std::max(ms - 0.2, 0.001) / px;
             p->msPerPixel = per > p->msPerPixel ? per : p->msPerPixel * 0.5 + per * 0.5;
             x += tw;
             if (x >= w) {
@@ -1079,17 +1184,19 @@ struct Ctx : Obj {
                 ensureTexture(s);
             }
         }
-        std::vector<uint32_t> v(L.instanceBase + (size_t)L.instanceStride * (scene ? std::max<size_t>(scene->instances.size(), 1) : 1));
+        std::vector<uint32_t> v(L.instanceBase + (size_t)L.instanceStride * (scene ? std::max<size_t>(scene->parts.size(), 1) : 1));
         header(v, p);
         for (auto& r : L.globalRecords) {
             fillRecord(v.data() + r.second, r.first, nullptr);
         }
         if (scene) {
-            for (size_t i = 0; i < scene->instances.size(); i++) {
+            for (size_t i = 0; i < scene->parts.size(); i++) {
+                const Scene::Part& part = scene->parts[i];
                 uint32_t* rec = v.data() + L.instanceBase + i * L.instanceStride;
-                rec[0] = kindOf[i];
+                rec[0] = kindOf[part.instance];
+                rec[1] = part.first;
                 for (auto& r : L.instanceRecords) {
-                    fillRecord(rec + r.second, r.first, scene->instances[i]);
+                    fillRecord(rec + r.second, r.first, scene->instances[part.instance]);
                 }
             }
         }
@@ -1125,15 +1232,17 @@ static RTresult failure(Ctx* c, const char* fn, const std::string& e, RTresult c
 // No C++ exception may leave the DLL: Bakery is built with another compiler and could not catch it.
 template <class F> static RTresult guard(const char* fn, Ctx* c, F f) {
     try {
-        return f();
-    } catch (GpuError& e) {
-        return failure(c, fn, e.what(), e.code == VK_ERROR_OUT_OF_DEVICE_MEMORY || e.code == VK_ERROR_OUT_OF_HOST_MEMORY ? RT_ERROR_MEMORY_ALLOCATION_FAILED : RT_ERROR_LAUNCH_FAILED);
-    } catch (std::bad_alloc&) {
-        return failure(c, fn, "out of system memory", RT_ERROR_MEMORY_ALLOCATION_FAILED);
-    } catch (std::exception& e) {
-        return failure(c, fn, e.what(), RT_ERROR_INVALID_SOURCE);
+        try {
+            return f();
+        } catch (GpuError& e) {
+            return failure(c, fn, e.what(), e.code == VK_ERROR_OUT_OF_DEVICE_MEMORY || e.code == VK_ERROR_OUT_OF_HOST_MEMORY ? RT_ERROR_MEMORY_ALLOCATION_FAILED : RT_ERROR_LAUNCH_FAILED);
+        } catch (std::bad_alloc&) {
+            return failure(c, fn, "out of system memory", RT_ERROR_MEMORY_ALLOCATION_FAILED);
+        } catch (std::exception& e) {
+            return failure(c, fn, e.what(), RT_ERROR_INVALID_SOURCE);
+        }
     } catch (...) {
-        return failure(c, fn, "unknown error", RT_ERROR_INVALID_SOURCE);
+        return RT_ERROR_MEMORY_ALLOCATION_FAILED;       // not even enough memory for the message
     }
 }
 
@@ -1142,6 +1251,16 @@ template <class T, class... A> static RTresult create(const char* fn, Ctx* c, T*
         *out = c->add(new T(a...));
         return RT_SUCCESS;
     });
+}
+
+// Bakery only shows the number 1281 for these, so the log has to say which call it was.
+static RTresult rejected(const char* fn, const char* condition) {
+    static int count = 0;
+    if (count < 20) {
+        count++;
+        logf("%s: invalid value, needs %s", fn, condition);
+    }
+    return RT_ERROR_INVALID_VALUE;
 }
 
 static bool trace() {
@@ -1156,7 +1275,7 @@ static bool trace() {
 
 #define API extern "C" __declspec(dllexport) RTresult __cdecl
 #define CTX(o) ((o)->ctx)
-#define NEED(x) if (!(x)) { return RT_ERROR_INVALID_VALUE; }
+#define NEED(x) if (!(x)) { return rejected(__func__, #x); }
 // Bakery ignores some failed calls and goes on to use the handle, so a failure must leave an empty handle, not a random one.
 #define CLEAR(p) if (p) { *(p) = nullptr; }
 
@@ -1176,14 +1295,23 @@ API rtContextCreate(Ctx** out) {
 API rtContextDestroy(Ctx* c) {
     NEED(c);
     TR("rtContextDestroy after %llu launches", (unsigned long long)c->launches);
+    if (c->launches) {
+        logf("%.1f s: %llu launches, %.1f s of GPU work in %llu submissions (longest %.0f ms%s), including %.1f s for the scene; %.1f s preparing shaders", (::nowMs() - c->startMs) / 1000,
+             (unsigned long long)c->launches, c->gpu.gpuMs / 1000, (unsigned long long)c->gpu.submissions, c->gpu.longestMs, c->gpu.lowPriority ? ", low priority" : "", c->sceneMs / 1000, c->shaderMs / 1000);
+    }
     delete c;
     return RT_SUCCESS;
 }
 extern "C" __declspec(dllexport) void __cdecl rtContextGetErrorString(Ctx* c, RTresult code, const char** s) {
     static std::string last;
-    last = c && !c->error.empty() ? c->error : code == RT_SUCCESS ? "Success" : c ? "Error " + std::to_string((int)code) : gCreateError;
+    const char* text = "out of system memory";
+    try {
+        last = c && !c->error.empty() ? c->error : code == RT_SUCCESS ? "Success" : c ? "Error " + std::to_string((int)code) : gCreateError;
+        text = last.c_str();
+    } catch (std::exception&) {
+    }
     if (s) {
-        *s = last.c_str();
+        *s = text;
     }
 }
 API rtContextGetDeviceCount(Ctx* c, unsigned* n) {
@@ -1201,12 +1329,14 @@ API rtContextSetDevices(Ctx*, unsigned, const int*) {
 }
 API rtDeviceGetDeviceCount(unsigned* n) {
     NEED(n);
-    auto& d = Gpu::devices();
-    *n = !d.empty() && d[0].usable ? 1 : 0;
-    return RT_SUCCESS;
+    *n = 0;
+    return guard("rtDeviceGetDeviceCount", nullptr, [&]() {
+        auto& d = Gpu::devices();
+        *n = !d.empty() && d[0].usable ? 1 : 0;
+        return RT_SUCCESS;
+    });
 }
-API rtDeviceGetAttribute(int, int attr, RTsize size, void* p) {
-    NEED(p);
+static RTresult deviceAttribute(int attr, RTsize size, void* p) {
     auto& d = Gpu::devices();
     if (d.empty() || !d[0].usable) {
         return RT_ERROR_NO_DEVICE;
@@ -1239,6 +1369,12 @@ API rtDeviceGetAttribute(int, int attr, RTsize size, void* p) {
     memcpy(p, &v, std::min(size, sizeof(v)));
     return RT_SUCCESS;
 }
+API rtDeviceGetAttribute(int, int attr, RTsize size, void* p) {
+    NEED(p);
+    return guard("rtDeviceGetAttribute", nullptr, [&]() {
+        return deviceAttribute(attr, size, p);
+    });
+}
 API rtContextGetAttribute(Ctx* c, int attr, RTsize size, void* p) {
     NEED(c && p);
     TR("rtContextGetAttribute %x", attr);
@@ -1257,13 +1393,17 @@ API rtGlobalSetAttribute(int, RTsize, const void*) {
 }
 API rtContextSetEntryPointCount(Ctx* c, unsigned n) {
     NEED(c && n <= 256);
-    c->raygen.resize(n);
-    return RT_SUCCESS;
+    return guard("rtContextSetEntryPointCount", c, [&]() {
+        c->raygen.resize(n);
+        return RT_SUCCESS;
+    });
 }
 API rtContextSetRayTypeCount(Ctx* c, unsigned n) {
     NEED(c && n <= 16);
-    c->miss.resize(n);
-    return RT_SUCCESS;
+    return guard("rtContextSetRayTypeCount", c, [&]() {
+        c->miss.resize(n);
+        return RT_SUCCESS;
+    });
 }
 API rtContextSetRayGenerationProgram(Ctx* c, unsigned i, Program* p) {
     NEED(c && i < c->raygen.size());
@@ -1279,9 +1419,9 @@ API rtContextSetMissProgram(Ctx* c, unsigned i, Program* p) {
 API rtContextLaunch2D(Ctx* c, unsigned e, RTsize w, RTsize h) {
     NEED(c);
     return guard("rtContextLaunch2D", c, [&]() {
-        double t = Ctx::nowMs();
+        double t = nowMs();
         c->launch(e, w, h);
-        TR("launch %u %s %dx%d %.1f ms", e, c->raygen[e]->info->mod->file.c_str(), (int)w, (int)h, Ctx::nowMs() - t);
+        TR("launch %u %s %dx%d %.1f ms", e, c->raygen[e]->info->mod->file.c_str(), (int)w, (int)h, nowMs() - t);
         return RT_SUCCESS;
     });
 }
