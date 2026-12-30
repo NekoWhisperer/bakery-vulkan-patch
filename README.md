@@ -184,7 +184,7 @@ version before 0.7.0.
 The versions 0.1.0 to 0.10.0 were test versions with the simple numbers 2 to 11. Their packages, their logs and the settings window still
 show those numbers: version 0.10.0 calls itself 11.0. In the git repository, each version has a tag such as `v0.10.0`.
 
-## What changed in version 1.0.0
+## What changed in version 0.11.1
 
 - The question about replacing files says so if the package is older than the installed files.
 - **Files in use** also adds and removes the folders `oidn-2.4.1` and `oidn-2.5.1`. With the original files, nothing of BakeryVulkan stays in
@@ -360,8 +360,8 @@ With the same compiler version, two builds of the same commit give identical fil
 If you change the code:
 
 - The version number is only in the file `VERSION`. The build puts it into the DLLs, the scripts for Unity and the file names.
-- Your build is called `1.0.0-dev-` and the start of the commit's ID, and also `-changed` if you have changes that are not committed.
-  Only a commit with a version tag is built under the plain number. `python3 tools/build_release.py --version 1.0.0` sets the name by hand.
+- Your build is called `0.11.1-dev-` and the start of the commit's ID, and also `-changed` if you have changes that are not committed.
+  Only a commit with a version tag is built under the plain number. `python3 tools/build_release.py --version 0.11.1` sets the name by hand.
 
 ### Building it on GitHub
 
