@@ -338,4 +338,4 @@ The DLLs contain code from these projects. Their license texts are in `licenses`
 - MinGW-w64 11.0.1 runtime and winpthreads
 
 The folders `oidn-2.4.1` and `oidn-2.5.1` hold unchanged files of the official Windows builds of Open Image Denoise
-(https://github.com/RenderKit/oidn, Apache License 2.0) and oneTBB. `tools/get_oidn.sh` downloads them again.
+(https://github.com/RenderKit/oidn, Apache License 2.0) and oneTBB. `tools/build_release.py` downloads them again.

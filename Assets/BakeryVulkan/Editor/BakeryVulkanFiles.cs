@@ -16,7 +16,7 @@ public static class BakeryVulkanFiles {
         public string version;
     }
 
-    // The version of these scripts. tools/build_release.sh checks that the DLLs have the same one.
+    // The version of these scripts. tools/build_release.py checks that the DLLs have the same one.
     const string kToolVersion = "0.10.0";
 
     public static readonly string[] kNames = {"optix.6.0.0.dll", "optix.1.dll", "OIDN2.dll", "cudart64_91.dll", kDriver};

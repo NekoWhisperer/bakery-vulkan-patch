@@ -1,3 +1,2 @@
-*.dll binary
-*.sh text eol=lf
-*.bytes binary
+# Files are always checked out as they are here, so that a build on Windows gives the same files as one on Linux.
+* -text

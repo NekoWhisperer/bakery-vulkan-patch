@@ -2,7 +2,7 @@
 
 usage: make_package.py <output .unitypackage> <output .zip>
        make_package.py --record        before a release: adds this version's files to tools/shipped.txt
-Needs the DLLs in Assets/BakeryVulkan/Files and third_party (see build_release.sh). Needs no file of Bakery.
+Needs the DLLs in Assets/BakeryVulkan/Files and third_party (see build_release.py). Needs no file of Bakery.
 Every asset ID (GUID) is fixed: either listed here, or made from the path. tools/shipped.txt has every file of every
 release. Files in it that this version no longer has go into old_files.txt, and the editor script deletes them after an update.
 """
@@ -30,7 +30,7 @@ FILES = {
     OWN + "LICENSE-OpenImageDenoise-third-party.txt": "licenses/OpenImageDenoise-third-party.txt",
     OWN + "LICENSE-oneTBB-third-party.txt": "licenses/oneTBB-third-party.txt",
 }
-# made by get_oidn.sh
+# made by build_release.py
 for version in ("2.4.1", "2.5.1"):
     for part in ("OpenImageDenoise", "OpenImageDenoise_core", "OpenImageDenoise_device_cpu", "OpenImageDenoise_device_hip",
                  "OpenImageDenoise_device_cuda", "tbb12"):
