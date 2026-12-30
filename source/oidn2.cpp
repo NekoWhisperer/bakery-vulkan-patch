@@ -60,7 +60,7 @@ HMODULE self;
 Handle device;
 bool onCpu;
 std::string failure;
-std::string usedCard, whyCpu;          // for "Test the denoisers"
+bool cpuWanted;
 const char* runtime = "not found";     // the file of AMD's driver
 
 std::wstring ownFolder() {
@@ -92,12 +92,7 @@ void note(bool isError, const char* fmt, ...) {
     }
 }
 
-void because(const std::string& reason) {
-    whyCpu += (whyCpu.empty() ? "" : "; ") + reason;
-}
-
-// "Test the denoisers" in the settings window names a file here. The first line that is written to it is gpu, cpu (as set) or
-// fallback, and the second one is the card or the reason.
+// "Test the denoisers" in the settings window names a file here. It gets the word gpu, cpu (as set) or fallback.
 void report() {
     static bool done;
     wchar_t path[1024];
@@ -107,7 +102,7 @@ void report() {
     }
     done = true;
     if (FILE* f = _wfopen(path, L"wb")) {
-        fprintf(f, "%s\n%s", !onCpu ? "gpu" : whyCpu.empty() ? "cpu" : "fallback", (onCpu ? whyCpu : usedCard).c_str());
+        fputs(!onCpu ? "gpu" : cpuWanted ? "cpu" : "fallback", f);
         fclose(f);
     }
 }
@@ -229,7 +224,6 @@ bool openDevice(bool cpu, const Card& card) {
         if (d && !oidn.getError(d, &message)) {
             device = d;
             onCpu = cpu;
-            usedCard = label;
             note(false, "Denoiser: runs on %s \"%s\"", cpu ? "the CPU" : type == TypeHip ? "AMD GPU" : type == TypeCuda ? "Nvidia GPU" : "GPU", label.c_str());
             return true;
         }
@@ -238,9 +232,6 @@ bool openDevice(bool cpu, const Card& card) {
         }
         failure = message ? message : "unknown error";
         note(true, "Denoiser: \"%s\" cannot be used: %s", label.c_str(), failure.c_str());
-        if (!cpu) {
-            because(label + " cannot be used: " + failure);
-        }
         if (d) {
             oidn.releaseDevice(d);
         }
@@ -326,13 +317,9 @@ API Handle oidnNewDevice(int) {
     }
     char want[8] = {};
     GetEnvironmentVariableA("BAKERYVK_DENOISER", want, sizeof(want));
-    bool cpu = card.cpu || !_stricmp(want, "cpu");
+    bool cpu = cpuWanted = card.cpu || !_stricmp(want, "cpu");
     if (load() && (cpu || !openDevice(false, card))) {
         if (!cpu) {
-            if (whyCpu.empty()) {
-                because(strcmp(runtime, "not found") ? std::string(runtime) + " of AMD's driver found no card that Open Image Denoise supports"
-                                                     : "no AMD driver with amdhip64_7.dll or amdhip64_6.dll was found, which is normal without an AMD card");
-            }
             note(true, "Denoiser: found no GPU that it can use, so it runs on the CPU (AMD runtime: %s)", runtime);
         }
         openDevice(true, card);
@@ -423,7 +410,6 @@ API void oidnExecuteFilter(Filter* f) {
     bool ok = run(*f);
     if (!ok && !onCpu) {
         note(true, "Denoiser: the GPU failed (%s), continuing on the CPU", failure.c_str());
-        because("the graphics card failed: " + failure);
         close(*f);
         // The failed device stays open: closing it could wait for work that never ends.
         if (openDevice(true, Card())) {
