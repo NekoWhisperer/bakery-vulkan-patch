@@ -393,7 +393,7 @@ What starts the build decides which kind it is:
 | Where the files are | on the page of the run under **Actions**, for 5 days | Releases, marked as pre-release | Releases |
 
 The file `VERSION` has the version that is being worked on, here `1.1.0`. A tag with other numbers stops the build.
-Raise it right after a release, because a test build `1.1.0-dev` counts as older than the release `1.1.0`.
+After the release `1.1.0`, test builds are called `1.1.1-dev` by themselves, so change `VERSION` only for the next release.
 
 For the last two, the workflow `Release` makes a draft release, and its notes link the commit and the build run.
 In a public repository it also signs where the files come from: `gh attestation verify <file> --repo <owner>/<repository>` checks that.
