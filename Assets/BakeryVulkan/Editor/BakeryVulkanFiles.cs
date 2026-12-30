@@ -367,7 +367,14 @@ public static class BakeryVulkanFiles {
         if (old == null || choice == keep) {
             return;
         }
-        if (EditorUtility.DisplayDialog("BakeryVulkan", "Bakery's folder has files of BakeryVulkan version " + old + ". This package brings version " + next + (Compare(next, old) < 0 ? ", which is older." : ".") + "\n\nReplace them?", "Use version " + next, "Keep version " + old)) {
+        string question = "Bakery's folder has files of BakeryVulkan version " + old + ". This package brings version " + next, yes = "Use version " + next;
+        if (Compare(next, old) < 0) {
+            yes = "Roll back to " + next;
+            question += ", which is older.\n\nRoll back to version " + next + "?\n\nIf you keep version " + old + ", import its package again, because the scripts of this tool are already the older ones.";
+        } else {
+            question += ".\n\nReplace them?";
+        }
+        if (EditorUtility.DisplayDialog("BakeryVulkan", question, yes, "Keep version " + old)) {
             Report(Use(true));
         } else {
             Choice = keep;

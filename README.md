@@ -177,7 +177,11 @@ With **Log verbosity** set to "Everything", `log.txt` has one line for each step
 
 ## Going back to an earlier version
 
-Delete the folder `Assets/BakeryVulkan/Editor`, or this version offers to replace the older one again. For version 0.11.0 or older, also
+Import the package of the earlier version over this one, and choose **Roll back** when Unity asks. Up to version 0.11.1 the question has other
+words, but does the same. Your settings, your lightmaps and Bakery's original files do not change. To return to the newer version, import its
+package again.
+
+This works back to version 0.11.1. For an older one, first delete the folder `Assets/BakeryVulkan/Editor`, or this version offers to replace the older one again. For version 0.11.0 or older, also
 delete `oidn-2.4.1` and `oidn-2.5.1` in `Assets/BakeryVulkan/Files`, because those versions need them in Bakery's folder. Close Unity and
 open it again, then import the package of the earlier version. With **Log verbosity** set to "Everything", it shows which version ran, for example
 "BakeryVulkan 0.11.0". Versions before 0.6.0
@@ -191,6 +195,7 @@ show those numbers: version 0.10.0 calls itself 11.0. In the git repository, eac
 
 - The folders `oidn-2.4.1` and `oidn-2.5.1` stay in `Assets/BakeryVulkan/Files`, and OpenImageDenoise2 loads them from there. If an
   older version put them into Bakery's folder, the tool moves them back once.
+- Importing an older package asks whether to roll back.
 - If Unity still runs the old scripts of this tool after an import, the tool asks Unity once to compile them again.
 - The question about replacing files also says so if a test build is older than the installed one. Test builds have a number for that.
 - The label "OpenImageDenoise2 runs on" in the window is no longer cut off.
