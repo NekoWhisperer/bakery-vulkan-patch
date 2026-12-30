@@ -264,6 +264,21 @@ public class BakeryVulkanWindow : EditorWindow {
         Repaint();
     }
 
+    static void OpenLogFolder() {
+        string folder = DataFolder();
+        if (folder == null) {
+            return;
+        }
+        Directory.CreateDirectory(folder);
+        string log = Path.Combine(folder, "log.txt");
+        if (File.Exists(log)) {
+            EditorUtility.RevealInFinder(log);
+        } else {
+            // With the log set to "Errors only" there is no file until something fails.
+            EditorUtility.OpenWithDefaultApp(folder);
+        }
+    }
+
     void OnGUI() {
         scroll = EditorGUILayout.BeginScrollView(scroll);
         bool baking = Baking();
@@ -281,6 +296,9 @@ public class BakeryVulkanWindow : EditorWindow {
             GUIUtility.ExitGUI();
         }
         EditorGUI.EndDisabledGroup();
+        if (GUILayout.Button("Open log folder")) {
+            OpenLogFolder();
+        }
         EditorGUI.BeginDisabledGroup(baking || test != null || !vulkan);
         EditorGUI.BeginChangeCheck();
         CardPopup();
@@ -309,13 +327,6 @@ public class BakeryVulkanWindow : EditorWindow {
             StartTest();
         }
         EditorGUI.EndDisabledGroup();
-        if (GUILayout.Button("Open log folder")) {
-            string folder = DataFolder();
-            if (folder != null) {
-                Directory.CreateDirectory(folder);
-                EditorUtility.RevealInFinder(Path.Combine(folder, "log.txt"));
-            }
-        }
         if (message != "") {
             EditorGUILayout.HelpBox(message, MessageType.Error);
         }

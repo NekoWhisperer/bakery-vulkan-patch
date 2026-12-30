@@ -1,6 +1,7 @@
 """Builds the DLLs from source and makes the release files in out/.
 
 usage: build_release.py
+       build_release.py --version-only        only writes source/version.h
 Runs on Ubuntu 24.04 (packages: see README.md) and on Windows 10/11, and downloads what it needs into third_party/.
 On Windows it needs only Git and Python. The compiler is downloaded too: the same version as in Ubuntu 24.04.
 """
@@ -29,13 +30,16 @@ def read(path):
         return f.read()
 
 
-def versions():
-    """The version of the DLLs. Stops if the scripts and the DLLs do not have the same one."""
-    version = re.search(r'^const char\* const kVersion = "(.*)";', read("source/optix6.cpp"), re.M).group(1)
-    tool = re.search(r'const string kToolVersion = "(.*)";', read("Assets/BakeryVulkan/Editor/BakeryVulkanFiles.cs")).group(1)
-    for rc in ("source/version.rc", "source/version_oidn2.rc"):
-        if '"ProductVersion", "%s"' % tool not in read(rc):
-            sys.exit("BakeryVulkanFiles.cs has version %s, but not %s" % (tool, rc))
+def write_version():
+    """Reads the file VERSION, the only place with the version number, and writes source/version.h for the DLLs."""
+    version = read("VERSION").strip()
+    match = re.fullmatch(r"(\d+)(?:\.(\d+)\.(\d+)(?:-[0-9A-Za-z.-]+)?)?", version)
+    if not match:
+        sys.exit("The file VERSION must have a version such as 1.2.3 or 1.2.3-beta.1, not \"%s\"" % version)
+    # Windows has a second field, only for numbers.
+    numbers = ",".join(n or "0" for n in match.groups()) + ",0"
+    with open("source/version.h", "w", newline="\n") as f:
+        f.write("// made by tools/build_release.py from the file VERSION\n#define BAKERYVK_VERSION \"%s\"\n#define BAKERYVK_NUMBERS %s\n" % (version, numbers))
     return version
 
 
@@ -96,9 +100,7 @@ def get_compiler():
 
 def build_glslang(prefix, suffix):
     options = ["-DCMAKE_C_COMPILER=%sgcc%s" % (prefix, suffix), "-DCMAKE_CXX_COMPILER=%sg++%s" % (prefix, suffix), "-DCMAKE_RC_COMPILER=%swindres" % prefix]
-    if WINDOWS:
-        options.append("-DPython3_EXECUTABLE=" + sys.executable.replace("\\", "/"))
-    else:
+    if not WINDOWS:
         options.append("-DCMAKE_SYSTEM_NAME=Windows")
     print("Building glslang", flush=True)
     run("cmake", "-S", "third_party/glslang", "-B", "third_party/glslang-build", "-G", "Ninja", "-DCMAKE_BUILD_TYPE=Release", *options,
@@ -126,7 +128,9 @@ def build_dlls(prefix, suffix):
 
 def main():
     os.chdir(ROOT)
-    version = versions()
+    version = write_version()
+    if sys.argv[1:] == ["--version-only"]:
+        return
     os.makedirs("third_party", exist_ok=True)
     os.makedirs("out", exist_ok=True)
     clone("glslang", "https://github.com/KhronosGroup/glslang", "15.1.0", "1062752a891c95b2bfeed9e356562d88f9df84ac")
@@ -139,9 +143,9 @@ def main():
     build_glslang(*names)
     build_dlls(*names)
     print("Making the package", flush=True)
-    files = ["BakeryVulkan-AMD-v%s.%s" % (version, kind) for kind in ("unitypackage", "zip")]
+    files = ["BakeryVulkan-%s.%s" % (version, kind) for kind in ("unitypackage", "zip")]
     run(sys.executable, "tools/make_package.py", *["out/" + name for name in files])
-    with open("out/SHA256SUMS-v%s.txt" % version, "w", newline="\n") as f:
+    with open("out/SHA256SUMS-%s.txt" % version, "w", newline="\n") as f:
         f.write("".join("%s  %s\n" % (checksum("out/" + name), name) for name in files))
     with open("out/version.txt", "w", newline="\n") as f:
         f.write(version + "\n")

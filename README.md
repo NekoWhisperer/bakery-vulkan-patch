@@ -27,9 +27,9 @@ Requirements: 64-bit Windows, a current graphics driver, and a GPU with hardware
 
 1. Import Bakery first, if it is not in the project yet.
 2. In Unity, choose **Assets > Import Package > Custom Package** and select
-   `BakeryVulkan-AMD-v0.10.0.unitypackage`. Keep every item ticked and click **Import**.
+   `BakeryVulkan-<version>.unitypackage`. Keep every item ticked and click **Import**.
    When Unity asks whether to use BakeryVulkan, click **Use BakeryVulkan**. If you had an older version, it asks whether
-   to replace it: click **Use version 0.10.0**.
+   to replace it: click **Use version** with the new number.
    The original files are saved first, in `Assets/BakeryVulkan/Originals~`. Unity ignores that folder.
    (By hand instead: with Unity closed, copy the folder `Assets` from the zip over the one in your project. Back up the
    four original DLLs first, and leave the `.meta` files as they are. Delete `nvcuda.dll` if you put the originals back.)
@@ -118,7 +118,7 @@ on Vulkan. Only the features that Bakery ties to OptiX 9 are missing: caustics a
   Click **Put BakeryVulkan's files in place again** in the settings window. If the file disappears again, an antivirus program may have removed it.
 - After an update, a new button is missing in the settings window, or Bakery's detection still says "no" for OpenImageDenoise: Unity may
   still run the old scripts. Fix the red errors in the Console, if there are any. Then delete the folder `Assets/BakeryVulkan/Editor` and
-  import the package again. From the next version on, the window and the Console say so when this happens.
+  import the package again. From version 0.11.0 on, the window and the Console say so when this happens.
   To see why a denoiser fails, click **Test the denoisers** in the settings window.
 - The first bake compiles shaders for each kind of light, so it starts slower than later ones.
 - The environment variable `BAKERYVK_DEVICE` with a part of a card's name, for example `6700`, overrides the window.
@@ -145,12 +145,20 @@ With the log set to "Everything", `log.txt` has one line for each step with its 
 ## Going back to an earlier version
 
 Delete the folder `Assets/BakeryVulkan/Editor`, or this version offers to replace the older one again. Close Unity and
-open it again, then import `BakeryVulkan-AMD-v0.9.0.unitypackage` (or `-v0.8.0`, `-v0.7.0` and so on). With the log set to "Everything", it
-shows which version ran: "BakeryVulkan 0.10.0", "BakeryVulkan 0.9.0" and so on. Versions before 0.6.0
+open it again, then import the package of the earlier version. With the log set to "Everything", it shows which version ran, for example
+"BakeryVulkan 0.11.0". Versions before 0.6.0
 only have RTX mode, so turn it on before you go back. Set the denoiser back to **OpenImageDenoise** before you go to a
 version before 0.7.0.
 
-In the git repository, the tags `v0.1.0` to `v0.10.0` are these versions.
+The versions 0.1.0 to 0.10.0 were test versions with the simple numbers 2 to 11. Their packages, their logs and the settings window still
+show those numbers: version 0.10.0 calls itself 11.0. In the git repository, each version has a tag such as `v0.10.0`.
+
+## What changed in version 0.11.0
+
+- The version numbers have three parts now. The versions 0.1.0 to 0.10.0 were called 2 to 11 before.
+- The window and the Console warn if Unity still runs the scripts of another version after an import.
+- **Test the denoisers** and **Open log folder** are near the top of the window. The folder also opens if there is no log yet.
+- For developers: the version number is only in the file `VERSION`, and the repository has no compiled files any more.
 
 ## What changed in version 0.10.0
 
@@ -236,7 +244,7 @@ no AMD card was available. NekoWhisperer confirmed an earlier version on an RX 6
 reports that version 0.3.0 stopped the stutter there, and that version 0.5.0 cut a bake with a 34 million triangle terrain from 24 to 17
 minutes. No result from a real AMD GPU is known yet for Terrain optimization (version 0.6.0), OpenImageDenoise2 (version 0.7.0), the speed test (version 0.8.0) and the preview (version 0.9.0).
 
-- In RTX mode, version 0.10.0 gives byte-identical files to the earlier versions in 23 test passes (33 files), also when the memory that
+- In RTX mode, version 0.11.0 gives byte-identical files to the earlier versions in 23 test passes (33 files), also when the memory that
   Bakery fills starts with garbage. It also passed with every allocation of the DLL guarded against
   overruns and use after free.
 - In non-RTX mode, 22 light and mixing passes match RTX mode. On a test terrain, sun, sky, AO, bounce light and
@@ -293,7 +301,7 @@ cd bakery-vulkan
 
 This gives you the newest state. For a released version, also run `git checkout` with its tag. `git tag` lists the tags.
 
-**4. Build:**
+**4. Build.** The repository has no compiled DLLs, so a copy of it does not work in Unity before this step:
 
 ```
 bash tools/build_release.sh
@@ -311,8 +319,7 @@ If you change the code:
 
 - `warning: this version of ... is not in tools/shipped.txt` is harmless for your own use. That list is for releases: it lets a later
   version delete files that are no longer needed.
-- For a new version number, change `kVersion` in `source/optix6.cpp`, both `.rc` files in `source`, and `kToolVersion` in
-  `Assets/BakeryVulkan/Editor/BakeryVulkanFiles.cs`. The build stops if the version of the scripts differs from the DLLs.
+- The version number is only in the file `VERSION`. The build puts it into the DLLs, the scripts for Unity and the file names.
 
 ### Building it on GitHub
 

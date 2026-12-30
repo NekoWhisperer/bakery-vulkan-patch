@@ -5,6 +5,7 @@ set -e
 cd "$(dirname "$0")"
 OUT=$1
 shift
+python3 ../../tools/build_release.py --version-only
 G=$GLSLANG_NATIVE
 g++ -std=c++17 -g "$@" -Wall -Wno-attributes -Wno-unused-function -I. -I../../source -I"$VULKAN_HEADERS/include" -I"$GLSLANG" -I"$G/include" -o "$OUT" \
     memtest.cpp speed.cpp ../../source/ptx.cpp ../../source/gpu.cpp ../../source/optix6.cpp $G/glslang/libglslang-default-resource-limits.a $G/SPIRV/libSPIRV.a \

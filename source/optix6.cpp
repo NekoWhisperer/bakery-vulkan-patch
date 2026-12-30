@@ -1,6 +1,7 @@
 // optix.6.0.0.dll replacement: the subset of the OptiX 6 host API that Bakery uses, on Vulkan ray queries.
 #include "gpu.hpp"
 #include "ptx.hpp"
+#include "version.h"
 #include "glslang/Public/ResourceLimits.h"
 #include "glslang/Public/ShaderLang.h"
 #include "SPIRV/GlslangToSpv.h"
@@ -14,7 +15,7 @@
 #include <set>
 #include <sstream>
 
-const char* const kVersion = "0.10.0";
+const char* const kVersion = BAKERYVK_VERSION;
 typedef size_t RTsize;
 enum RTresult {
     RT_SUCCESS = 0, RT_ERROR_INVALID_CONTEXT = 0x500, RT_ERROR_INVALID_VALUE = 0x501, RT_ERROR_MEMORY_ALLOCATION_FAILED = 0x502,

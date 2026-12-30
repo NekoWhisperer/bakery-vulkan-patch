@@ -16,8 +16,8 @@ public static class BakeryVulkanFiles {
         public string version;
     }
 
-    // The version of these scripts. tools/build_release.py checks that the DLLs have the same one.
-    const string kToolVersion = "0.10.0";
+    // The version of these scripts. tools/make_package.py puts the text of the file VERSION here.
+    const string kToolVersion = "@VERSION@";
 
     public static readonly string[] kNames = {"optix.6.0.0.dll", "optix.1.dll", "OIDN2.dll", "cudart64_91.dll", kDriver};
     // The package has them under these names, so that importing it never overwrites a file of Bakery.
@@ -84,7 +84,7 @@ public static class BakeryVulkanFiles {
             for (at = at < 0 ? b.Length : at + name.Length; at + 1 < b.Length && b[at] == 0 && b[at + 1] == 0;) {
                 at += 2;
             }
-            for (; at + 1 < b.Length && (b[at] != 0 || b[at + 1] != 0) && s.version.Length < 20; at += 2) {
+            for (; at + 1 < b.Length && (b[at] != 0 || b[at + 1] != 0) && s.version.Length < 64; at += 2) {
                 s.version += BitConverter.ToChar(b, at);
             }
             if (s.version == "") {

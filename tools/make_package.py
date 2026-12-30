@@ -110,6 +110,16 @@ def read(path):
         return f.read()
 
 
+def content(path):
+    """What goes into the package. The scripts get the version from the file VERSION."""
+    data = read(path)
+    if path.endswith("/BakeryVulkanFiles.cs"):
+        if data.count(b'"@VERSION@"') != 1:
+            sys.exit(path + " has no place for the version")
+        data = data.replace(b"@VERSION@", read("VERSION").strip())
+    return data
+
+
 def guid_of(asset):
     return IDS.get(asset) or hashlib.md5(asset.encode()).hexdigest()
 
@@ -120,7 +130,7 @@ def shipped():
 
 
 def current():
-    return [(hashlib.sha256(read(own)).hexdigest(), guid_of(asset), asset) for asset, own in sorted({**FILES, **UNITY_ONLY}.items())]
+    return [(hashlib.sha256(content(own)).hexdigest(), guid_of(asset), asset) for asset, own in sorted({**FILES, **UNITY_ONLY}.items())]
 
 
 def old_files():
@@ -167,7 +177,7 @@ def unity_package(path):
             meta = FOLDER_META if own is None else SCRIPT_META if asset.endswith(".cs") else PLUGIN_OFF_META if asset.endswith(".dll") else TEXT_META
             put(header(guid, 0, b"5", 0o755))
             if own:
-                member(guid + "/asset", old if asset == OLD_FILES else read(own))
+                member(guid + "/asset", old if asset == OLD_FILES else content(own))
             member(guid + "/asset.meta", ("fileFormatVersion: 2\nguid: %s\n%s" % (guid, meta)).encode())
             member(guid + "/pathname", asset.encode() + b"\n00")
         put(b"\0" * 1024)
@@ -181,7 +191,7 @@ def plain_zip(path):
             info = zipfile.ZipInfo(name, (2026, 1, 1, 0, 0, 0))
             info.compress_type = zipfile.ZIP_DEFLATED
             info.external_attr = 0o644 << 16
-            z.writestr(info, read(own))
+            z.writestr(info, content(own))
 
 
 if __name__ == "__main__":

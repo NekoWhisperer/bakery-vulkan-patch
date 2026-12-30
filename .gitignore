@@ -1,7 +1,8 @@
 *.o
-/source/optix.6.0.0.dll
+/source/version.h
+*.dll
+*.bytes
 *.unitypackage
 *.zip
-/source/OIDN2.dll
 /third_party/
 /out/
