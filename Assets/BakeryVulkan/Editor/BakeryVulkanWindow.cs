@@ -181,6 +181,20 @@ public class BakeryVulkanWindow : EditorWindow {
     }
 
     // Bakery's detection only says "no" if a denoiser fails. This runs the same test on a copy of the image, and says why.
+    // see report() in oidn2.cpp
+    static string RanOn(string report) {
+        const string can = "\nCan run on: AMD graphics card (RX 6000 or newer) or CPU.";
+        string[] line = report.Split(new char[] {'\n'}, 2);
+        string text = line.Length > 1 ? line[1] : "";
+        if (line[0] == "gpu") {
+            return "works.\nRan on: graphics card, " + text + "." + can;
+        }
+        if (line[0] == "cpu") {
+            return "works.\nRan on: CPU. This is normal, because \"" + kDenoiserLabel + "\" is set to \"" + kDenoiserModes[1] + "\"." + can;
+        }
+        return "works, but could not use the graphics card.\nRan on: CPU instead.\nReason: " + text + "." + can;
+    }
+
     static string TestDenoiser(string exe) {
         // Unity ignores files whose name starts with a dot. A relative path works with every user and folder name.
         const string copy = "hwtestdata/.BakeryVulkan-test.lz4", report = "hwtestdata/.BakeryVulkan-test.txt";
@@ -209,9 +223,9 @@ public class BakeryVulkanWindow : EditorWindow {
                 switch (p.ExitCode) {
                 case 0:
                     if (exe == "denoiserOIDN.exe") {
-                        return "works, on the CPU. This older version cannot use a graphics card.";
+                        return "works.\nRan on: CPU. This is normal, because this older version can only use the CPU.";
                     }
-                    return File.Exists(usedOn) ? "works, on " + File.ReadAllText(usedOn) + "." : "works";
+                    return File.Exists(usedOn) ? RanOn(File.ReadAllText(usedOn)) : "works.";
                 case unchecked((int)0xC0000135):
                     string missing = "";
                     foreach (string name in new string[] {"nvcuda.dll", "cudart64_91.dll", "OIDN2.dll", "OpenImageDenoise.dll", "tbb.dll"}) {
@@ -250,14 +264,14 @@ public class BakeryVulkanWindow : EditorWindow {
         foreach (string name in new string[] {"OpenImageDenoise", "OpenImageDenoise2"}) {
             EditorUtility.DisplayProgressBar("BakeryVulkan", "Testing " + name, 0.5f);
             try {
-                text += name + ": " + TestDenoiser(name == "OpenImageDenoise" ? "denoiserOIDN.exe" : "denoiserOIDN2.exe") + "\n";
+                text += name + ": " + TestDenoiser(name == "OpenImageDenoise" ? "denoiserOIDN.exe" : "denoiserOIDN2.exe") + "\n\n";
             } catch (Exception e) {
-                text += name + ": the test could not be started: " + e.Message + "\n";
+                text += name + ": the test could not be started: " + e.Message + "\n\n";
             } finally {
                 EditorUtility.ClearProgressBar();
             }
         }
-        if (EditorUtility.DisplayDialog("BakeryVulkan", text + "\nIf Bakery itself still says that they do not work, run its \"Detect optimal settings\" again.", "OK")) {
+        if (EditorUtility.DisplayDialog("BakeryVulkan", text + "If Bakery itself still says that they do not work, run its \"Detect optimal settings\" again.", "OK")) {
             UnityEngine.Debug.Log("BakeryVulkan: " + text);
         }
     }
