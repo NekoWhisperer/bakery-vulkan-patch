@@ -267,11 +267,19 @@ public class BakeryVulkanWindow : EditorWindow {
     void OnGUI() {
         scroll = EditorGUILayout.BeginScrollView(scroll);
         bool baking = Baking();
+        string outdated = BakeryVulkanFiles.Outdated();
+        if (outdated != null) {
+            EditorGUILayout.HelpBox(outdated, MessageType.Warning);
+        }
         if (baking) {
             EditorGUILayout.HelpBox("Locked while Bakery is baking.", MessageType.Info);
         }
         EditorGUI.BeginDisabledGroup(baking || test != null);
         bool vulkan = LibraryPopup();
+        if (GUILayout.Button("Test the denoisers")) {
+            TestDenoisers();
+            GUIUtility.ExitGUI();
+        }
         EditorGUI.EndDisabledGroup();
         EditorGUI.BeginDisabledGroup(baking || test != null || !vulkan);
         EditorGUI.BeginChangeCheck();
@@ -299,12 +307,6 @@ public class BakeryVulkanWindow : EditorWindow {
         }
         if (GUILayout.Button(test != null ? "Testing..." : "Find cards and test their speed")) {
             StartTest();
-        }
-        EditorGUI.EndDisabledGroup();
-        EditorGUI.BeginDisabledGroup(baking || test != null);
-        if (GUILayout.Button("Test the denoisers")) {
-            TestDenoisers();
-            GUIUtility.ExitGUI();
         }
         EditorGUI.EndDisabledGroup();
         if (GUILayout.Button("Open log folder")) {

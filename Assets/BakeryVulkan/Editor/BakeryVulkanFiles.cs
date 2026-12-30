@@ -16,6 +16,9 @@ public static class BakeryVulkanFiles {
         public string version;
     }
 
+    // The version of these scripts. tools/build_release.sh checks that the DLLs have the same one.
+    const string kToolVersion = "0.10.0";
+
     public static readonly string[] kNames = {"optix.6.0.0.dll", "optix.1.dll", "OIDN2.dll", "cudart64_91.dll", kDriver};
     // The package has them under these names, so that importing it never overwrites a file of Bakery.
     static readonly string[] kPackaged = {"optix.bytes", "optix.bytes", "oidn2.bytes", "oidn2.bytes", "oidn2.bytes"};
@@ -148,6 +151,11 @@ public static class BakeryVulkanFiles {
         }
         EditorApplication.update -= WhenIdle;
         waiting = false;
+        string outdated = Outdated();
+        if (outdated != null) {
+            UnityEngine.Debug.LogWarning("BakeryVulkan: " + outdated);
+            return;
+        }
         try {
             Check();
             RemoveOld();
@@ -269,6 +277,16 @@ public static class BakeryVulkanFiles {
         }
     }
 
+    // Unity keeps running the old scripts after an import if any script in the project has an error. They may not know all
+    // files of the new package. Returns null if the scripts and the package belong together.
+    public static string Outdated() {
+        string package = PackageVersion();
+        if (package == "" || package == kToolVersion) {
+            return null;
+        }
+        return "Unity still runs the scripts of version " + kToolVersion + ", but the package is version " + package + ". If this stays after a restart of Unity, fix the red errors in the Console first. Then delete the folder Assets/BakeryVulkan/Editor and import the BakeryVulkan package again.";
+    }
+
     // Whether the other files are the ones of this package, and only this one is not there
     public static bool DriverMissing() {
         for (int i = 0; i < kNames.Length; i++) {
@@ -307,6 +325,9 @@ public static class BakeryVulkanFiles {
     public static string Use(bool vulkan) {
         if (BakeryVulkanWindow.Baking()) {
             return "Bakery is baking. Try again when it is done.";
+        }
+        if (vulkan && Outdated() != null) {
+            return Outdated();
         }
         List<int> changed = new List<int>();
         string undo = Path.Combine(OriginalsFolder, "undo");

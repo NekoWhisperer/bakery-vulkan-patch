@@ -116,6 +116,10 @@ on Vulkan. Only the features that Bakery ties to OptiX 9 are missing: caustics a
 - Send `%LOCALAPPDATA%\BakeryVulkan\log.txt` and `Assets/Editor/x64/Bakery/.ftracelog.txt`.
 - "denoiserOIDN error: Unknown error (-1073741515)" means that a DLL is missing, most likely `nvcuda.dll` in `Assets/Editor/x64/Bakery`.
   Click **Put BakeryVulkan's files in place again** in the settings window. If the file disappears again, an antivirus program may have removed it.
+- After an update, a new button is missing in the settings window, or Bakery's detection still says "no" for OpenImageDenoise: Unity may
+  still run the old scripts. Fix the red errors in the Console, if there are any. Then delete the folder `Assets/BakeryVulkan/Editor` and
+  import the package again. From the next version on, the window and the Console say so when this happens.
+  To see why a denoiser fails, click **Test the denoisers** in the settings window.
 - The first bake compiles shaders for each kind of light, so it starts slower than later ones.
 - The environment variable `BAKERYVK_DEVICE` with a part of a card's name, for example `6700`, overrides the window.
   `BAKERYVK_DENOISER=cpu` and `BAKERYVK_LOG=debug` work too.

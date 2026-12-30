@@ -6,6 +6,10 @@ cd "$(dirname "$0")/.."
 ROOT=$PWD
 VERSION=$(sed -n 's/^const char\* const kVersion = "\(.*\)";$/\1/p' source/optix6.cpp)
 [ -n "$VERSION" ]
+TOOL=$(sed -n 's/^ *const string kToolVersion = "\(.*\)";$/\1/p' Assets/BakeryVulkan/Editor/BakeryVulkanFiles.cs)
+for f in source/version.rc source/version_oidn2.rc; do
+    grep -q "\"ProductVersion\", \"$TOOL\"" $f || { echo "BakeryVulkanFiles.cs has version $TOOL, but not $f"; exit 1; }
+done
 mkdir -p third_party out
 
 # exactly these commits, whatever happens to the tags
