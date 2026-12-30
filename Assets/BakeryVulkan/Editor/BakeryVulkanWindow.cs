@@ -17,6 +17,7 @@ public class BakeryVulkanWindow : EditorWindow {
 
     static readonly string[] kLibraries = {"BakeryVulkan (AMD, Intel, Nvidia)", "Original files (Nvidia only)"};
     static readonly string[] kLogModes = {"Errors only", "Everything (for debugging)"};
+    const string kDenoiserLabel = "OpenImageDenoise2 runs on";
     static readonly string[] kDenoiserModes = {"GPU, or CPU if that fails", "CPU only"};
     const int kTestSeconds = 120;
 
@@ -295,6 +296,8 @@ public class BakeryVulkanWindow : EditorWindow {
 
     void OnGUI() {
         scroll = EditorGUILayout.BeginScrollView(scroll);
+        // The default width cuts off the longest label.
+        EditorGUIUtility.labelWidth = EditorStyles.label.CalcSize(new GUIContent(kDenoiserLabel)).x + 10;
         bool baking = Baking();
         string outdated = BakeryVulkanFiles.Outdated();
         if (outdated != null) {
@@ -319,7 +322,7 @@ public class BakeryVulkanWindow : EditorWindow {
         EditorGUI.BeginDisabledGroup(baking || test != null || !vulkan);
         EditorGUI.BeginChangeCheck();
         CardPopup();
-        cpuDenoiser = EditorGUILayout.Popup("OpenImageDenoise2 runs on", cpuDenoiser ? 1 : 0, kDenoiserModes) == 1;
+        cpuDenoiser = EditorGUILayout.Popup(kDenoiserLabel, cpuDenoiser ? 1 : 0, kDenoiserModes) == 1;
         debugLog = EditorGUILayout.Popup("Log", debugLog ? 1 : 0, kLogModes) == 1;
         if (EditorGUI.EndChangeCheck()) {
             Save();

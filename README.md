@@ -184,6 +184,10 @@ version before 0.7.0.
 The versions 0.1.0 to 0.10.0 were test versions with the simple numbers 2 to 11. Their packages, their logs and the settings window still
 show those numbers: version 0.10.0 calls itself 11.0. In the git repository, each version has a tag such as `v0.10.0`.
 
+## What changed in version 1.0.0
+
+- The label "OpenImageDenoise2 runs on" in the window is no longer cut off.
+
 ## What changed in version 0.11.1
 
 - The question about replacing files says so if the package is older than the installed files.
