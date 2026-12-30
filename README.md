@@ -191,6 +191,7 @@ show those numbers: version 0.10.0 calls itself 11.0. In the git repository, eac
 
 - The folders `oidn-2.4.1` and `oidn-2.5.1` stay in `Assets/BakeryVulkan/Files`, and OpenImageDenoise2 loads them from there. If an
   older version put them into Bakery's folder, the tool moves them back once.
+- The question about replacing files also says so if a test build is older than the installed one. Test builds have a number for that.
 - The label "OpenImageDenoise2 runs on" in the window is no longer cut off.
 - The settings "Graphics card" and "Log" are now called "Graphics card selection" and "Log verbosity".
 - **Test the denoisers** says what each denoiser can run on and what it really ran on, for example "OpenImageDenoise2 (GPU/CPU): Works on GPU".
@@ -370,8 +371,10 @@ With the same compiler version, two builds of the same commit give identical fil
 If you change the code:
 
 - The version number is only in the file `VERSION`. The build puts it into the DLLs, the scripts for Unity and the file names.
-- Your build is called `0.11.1-dev-` and the start of the commit's ID, and also `-changed` if you have changes that are not committed.
-  Only a commit with a version tag is built under the plain number. `python3 tools/build_release.py --version 0.11.1` sets the name by hand.
+- Your build gets a name such as `1.0.0-dev.52+ef64d73`: 52 is the number of commits up to this one, and `ef64d73` is the start of the commit's
+  ID. If you have changes that are not committed, `.changed` follows. The tool in Unity uses the number to see which of two test builds is
+  newer. That only works for builds of the same branch. The form is the one of [Semantic Versioning](https://semver.org).
+  Only a commit with a version tag is built under the plain number. `python3 tools/build_release.py --version 1.0.0` sets the name by hand.
 
 ### Building it on GitHub
 
@@ -380,10 +383,11 @@ What starts the build decides which kind it is:
 | | Test build | Beta version | Release |
 |---|---|---|---|
 | Started by | a push to `main`, a pull request, or by hand under **Actions** | a tag such as `v1.1.0-beta.1` | a tag such as `v1.1.0` |
-| Version | `1.1.0-dev-ce818b1` | `1.1.0-beta.1` | `1.1.0` |
+| Version | `1.1.0-dev.52+ce818b1` | `1.1.0-beta.1` | `1.1.0` |
 | Where the files are | on the page of the run under **Actions**, for 5 days | Releases, marked as pre-release | Releases |
 
 The file `VERSION` has the version that is being worked on, here `1.1.0`. A tag with other numbers stops the build.
+Raise it right after a release, because a test build `1.1.0-dev` counts as older than the release `1.1.0`.
 
 For the last two, the workflow `Release` makes a draft release, and its notes link the commit and the build run.
 In a public repository it also signs where the files come from: `gh attestation verify <file> --repo <owner>/<repository>` checks that.

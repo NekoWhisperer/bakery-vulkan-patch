@@ -352,7 +352,8 @@ public static class BakeryVulkanFiles {
     }
 
     // Less than 0 if a is older than b, 0 if they are the same, more than 0 if a is newer. Null if nobody can tell.
-    // The order is 1.0.0, 1.1.0-beta.1, 1.1.0-beta.2, 1.1.0 (see https://semver.org).
+    // The order is 1.0.0, 1.1.0-beta.1, 1.1.0-beta.2, 1.1.0 (see https://semver.org). In 1.1.0-dev.52+ef64d73 the number
+    // counts the commits, and the part after the "+" does not count for the order.
     public static int? Compare(string a, string b) {
         int[] x = Numbers(a), y = Numbers(b);
         if (x == null || y == null) {
@@ -364,11 +365,13 @@ public static class BakeryVulkanFiles {
             }
         }
         string p = AfterHyphen(a), q = AfterHyphen(b);
-        if (p == q) {
+        if (a == b) {
             return 0;
         }
-        if (p.StartsWith("dev") || q.StartsWith("dev")) {
-            return null;        // the commit in the name of a test build does not say when it was made
+        // Without a number, nobody knows when a test build was made. Neither does its number tell if a beta is newer.
+        bool betas = p != "" && q != "", dev = p.StartsWith("dev"), dev2 = q.StartsWith("dev");
+        if (p == q || (dev && !p.StartsWith("dev.")) || (dev2 && !q.StartsWith("dev.")) || (betas && dev != dev2)) {
+            return null;
         }
         if (p == "" || q == "") {
             return p == "" ? 1 : -1;
@@ -386,12 +389,13 @@ public static class BakeryVulkanFiles {
     }
 
     static string AfterHyphen(string version) {
+        version = version.Split('+')[0];
         int at = version.IndexOf('-');
         return at < 0 ? "" : version.Substring(at + 1);
     }
 
     static int[] Numbers(string version) {
-        string[] parts = version.Split('-')[0].Split('.');
+        string[] parts = version.Split('-', '+')[0].Split('.');
         int[] n = new int[3];
         for (int i = 0; i < parts.Length; i++) {
             if (i > 2 || !int.TryParse(parts[i], out n[i])) {

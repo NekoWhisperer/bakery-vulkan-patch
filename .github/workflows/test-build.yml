@@ -1,5 +1,5 @@
 # Checks that a change still builds, and offers the package for testing: Actions > Test build > the run > Artifacts.
-# It is named after the commit, such as 1.1.0-dev-ce818b1, is deleted after 5 days, and never becomes a release.
+# It is named after the commit, such as 1.1.0-dev.52+ce818b1, is deleted after 5 days, and never becomes a release.
 name: Test build
 on:
   push:
@@ -21,6 +21,8 @@ jobs:
           persist-credentials: false
           # for a pull request its own last commit, so that the name of the package has that one
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          # all commits, because the name has their number
+          fetch-depth: 0
       - name: Install the compiler
         run: |
           sudo apt-get update

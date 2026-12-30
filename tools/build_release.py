@@ -3,7 +3,8 @@
 usage: build_release.py [--version <name>]
        build_release.py --version-only        only writes source/version.h
 The file VERSION has the version that is being worked on, such as 1.1.0. Only a commit with the tag v1.1.0 or v1.1.0-beta.1
-is built under that name. Every other build is a test build: 1.1.0-dev-<commit>. --version sets the name by hand.
+is built under that name. Every other build is a test build: 1.1.0-dev.<number of commits>+<commit>. --version sets
+the name by hand.
 Runs on Ubuntu 24.04 (packages: see README.md) and on Windows 10/11, and downloads what it needs into third_party/.
 On Windows it needs only Git and Python. The compiler is downloaded too: the same version as in Ubuntu 24.04.
 """
@@ -50,7 +51,11 @@ def version_name(base):
     tags = [tag[1:] for tag in ask_git("tag", "--points-at", "HEAD").split() if tag[1:].split("-")[0] == base] if commit else []
     if tags and not changed:
         return base if base in tags else sorted(tags)[-1]
-    return base + "-dev" + ("-" + commit[:7] if commit else "") + ("-changed" if commit and changed else "")
+    if not commit:
+        return base + "-dev"
+    # The number shows which test build is newer. A shallow clone has only the last commits, so it cannot count them.
+    count = "" if ask_git("rev-parse", "--is-shallow-repository") == "true" else ask_git("rev-list", "--count", "HEAD")
+    return base + "-dev" + (count and "." + count) + "+" + commit[:7] + (".changed" if changed else "")
 
 
 def write_version():
@@ -59,7 +64,7 @@ def write_version():
     if not re.fullmatch(r"\d+\.\d+\.\d+", base):
         sys.exit("The file VERSION must have three numbers such as 1.2.3, not \"%s\"" % base)
     version = version_name(base)
-    if not re.fullmatch(re.escape(base) + r"(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?", version):
+    if not re.fullmatch(re.escape(base) + r"(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?", version):
         sys.exit("This build would be version \"%s\", but the file VERSION says %s" % (version, base))
     # Windows has a second field, only for numbers.
     numbers = base.replace(".", ",") + ",0"
