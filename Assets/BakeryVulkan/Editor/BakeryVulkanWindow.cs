@@ -183,20 +183,24 @@ public class BakeryVulkanWindow : EditorWindow {
     // Bakery's detection only says "no" if a denoiser fails. This runs the same test on a copy of the image, and says why.
     static string TestDenoiser(string exe) {
         // Unity ignores files whose name starts with a dot. A relative path works with every user and folder name.
-        const string copy = "hwtestdata/.BakeryVulkan-test.lz4";
+        const string copy = "hwtestdata/.BakeryVulkan-test.lz4", report = "hwtestdata/.BakeryVulkan-test.txt";
         string folder = Path.GetFullPath(BakeryVulkanFiles.BakeryFolder), image = Path.Combine(folder, copy);
         string source = Path.Combine(folder, "hwtestdata/image.lz4");
         if (!File.Exists(source)) {
             return "Bakery's test image hwtestdata/image.lz4 is missing. Import it from Bakery's package again.";
         }
+        string usedOn = Path.Combine(folder, report);
         File.Copy(source, image, true);
         try {
+            File.Delete(usedOn);
             ProcessStartInfo info = new ProcessStartInfo();
             info.FileName = Path.Combine(folder, exe);
             info.Arguments = "c " + copy + " " + copy + " 16 0";
             info.WorkingDirectory = folder;
             info.UseShellExecute = false;
             info.CreateNoWindow = true;
+            // OIDN2.dll of BakeryVulkan writes there what it really ran on.
+            info.EnvironmentVariables["BAKERYVK_DENOISER_REPORT"] = report;
             using (Process p = Process.Start(info)) {
                 if (!p.WaitForExit(kTestSeconds * 1000)) {
                     p.Kill();
@@ -204,7 +208,10 @@ public class BakeryVulkanWindow : EditorWindow {
                 }
                 switch (p.ExitCode) {
                 case 0:
-                    return "works";
+                    if (exe == "denoiserOIDN.exe") {
+                        return "works, on the CPU. This older version cannot use a graphics card.";
+                    }
+                    return File.Exists(usedOn) ? "works, on " + File.ReadAllText(usedOn) + "." : "works";
                 case unchecked((int)0xC0000135):
                     string missing = "";
                     foreach (string name in new string[] {"nvcuda.dll", "cudart64_91.dll", "OIDN2.dll", "OpenImageDenoise.dll", "tbb.dll"}) {
@@ -222,6 +229,7 @@ public class BakeryVulkanWindow : EditorWindow {
             }
         } finally {
             File.Delete(image);
+            File.Delete(usedOn);
         }
     }
 
