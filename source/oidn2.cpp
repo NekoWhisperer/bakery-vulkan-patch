@@ -10,6 +10,7 @@
 #include <map>
 #include <string>
 #include <type_traits>
+#include <vector>
 
 #define API extern "C" __declspec(dllexport)
 typedef void* Handle;
@@ -20,6 +21,8 @@ enum { TypeCpu = 1, TypeSycl = 2, TypeCuda = 3, TypeHip = 4 };
 struct Library {
     int (*numDevices)();
     int (*deviceInt)(int, const char*);
+    bool (*deviceBool)(int, const char*);
+    const void* (*deviceData)(int, const char*, size_t*);
     const char* (*deviceString)(int, const char*);
     Handle (*newDevice)(int);
     void (*commitDevice)(Handle);
@@ -56,19 +59,23 @@ HMODULE self;
 Handle device;
 bool onCpu;
 std::string failure;
+const char* runtime = "not found";     // the file of AMD's driver
 
-// One log for the whole package: optix.6.0.0.dll of BakeryVulkan is always loaded in Bakery's denoiser.
-void note(const char* fmt, ...) {
+// The log, the settings and the choice of the card belong to optix.6.0.0.dll of BakeryVulkan, which is always loaded
+// in Bakery's denoiser.
+FARPROC shared(const char* name) {
+    HMODULE m = GetModuleHandleW(L"optix.6.0.0.dll");
+    return m ? GetProcAddress(m, name) : nullptr;
+}
+
+void note(bool isError, const char* fmt, ...) {
     char b[1024];
     va_list va;
     va_start(va, fmt);
     vsnprintf(b, sizeof(b), fmt, va);
     va_end(va);
-    typedef void (*Log)(const char*);
-    HMODULE m = GetModuleHandleW(L"optix.6.0.0.dll");
-    Log log = m ? (Log)(void*)GetProcAddress(m, "bakeryvkLog") : nullptr;
-    if (log) {
-        log(b);
+    if (auto log = (void (*)(const char*, int))(void*)shared("bakeryvkLog")) {
+        log(b, isError);
     }
 }
 
@@ -88,6 +95,7 @@ bool load() {
     // AMD's driver installs one of these, depending on its age, and each build of Open Image Denoise needs its own.
     bool hip7 = LoadLibraryExW(L"amdhip64_7.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     bool hip6 = !hip7 && LoadLibraryExW(L"amdhip64_6.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    runtime = hip7 ? "amdhip64_7.dll" : hip6 ? "amdhip64_6.dll" : runtime;
     const wchar_t* folder = hip6 ? L"oidn-2.4.1" : L"oidn-2.5.1";
     std::wstring path(32768, 0);
     path.resize(GetModuleFileNameW(self, &path[0], (DWORD)path.size()));
@@ -98,7 +106,7 @@ bool load() {
     HMODULE m = LoadLibraryExW(path.c_str(), nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (!m) {
         failure = "cannot load OpenImageDenoise.dll, error " + std::to_string(GetLastError());
-        note("Denoiser: %s (%ls)", failure.c_str(), path.c_str());
+        note(true, "Denoiser: %s (%ls)", failure.c_str(), path.c_str());
         return false;
     }
     ok = true;
@@ -108,6 +116,8 @@ bool load() {
     };
     get(oidn.numDevices, "oidnGetNumPhysicalDevices");
     get(oidn.deviceInt, "oidnGetPhysicalDeviceInt");
+    get(oidn.deviceBool, "oidnGetPhysicalDeviceBool");
+    get(oidn.deviceData, "oidnGetPhysicalDeviceData");
     get(oidn.deviceString, "oidnGetPhysicalDeviceString");
     get(oidn.newDevice, "oidnNewDeviceByID");
     get(oidn.commitDevice, "oidnCommitDevice");
@@ -126,14 +136,45 @@ bool load() {
     if (!ok) {
         failure = "OpenImageDenoise.dll is not the expected version";
     }
-    note("Denoiser: %ls, AMD runtime %s", folder, hip7 ? "amdhip64_7.dll" : hip6 ? "amdhip64_6.dll" : "not found");
+    note(false, "Denoiser: %ls, AMD runtime: %s", folder, runtime);
     return ok;
 }
 
-// Open Image Denoise lists the devices from fastest to slowest.
-bool openDevice(bool cpu) {
+struct Card {
+    uint8_t uuid[16] = {}, luid[8] = {};
+    char name[256] = {};
+    int known = 0, cpu = 0;
+};
+
+// How sure it is that this is the card that also bakes
+int match(int id, const Card& card) {
+    auto same = [&](const char* flag, const char* data, const uint8_t* want, size_t size) {
+        size_t n = 0;
+        const void* p = oidn.deviceBool(id, flag) ? oidn.deviceData(id, data, &n) : nullptr;
+        return p && n == size && !memcmp(p, want, size);
+    };
+    if (!card.known) {
+        return 0;
+    }
+    if (same("uuidSupported", "uuid", card.uuid, 16) || (card.known == 2 && same("luidSupported", "luid", card.luid, 8))) {
+        return 2;
+    }
+    const char* name = oidn.deviceString(id, "name");
+    return name && !strcmp(name, card.name) ? 1 : 0;
+}
+
+// The card that also bakes comes first, then the others as Open Image Denoise lists them, from fastest to slowest.
+bool openDevice(bool cpu, const Card& card) {
+    std::vector<int> order;
     int n = oidn.numDevices();
-    for (int i = 0; i < n; i++) {
+    for (int m = 2; m >= 0; m--) {
+        for (int i = 0; i < n; i++) {
+            if (match(i, card) == m) {
+                order.push_back(i);
+            }
+        }
+    }
+    for (int i : order) {
         int type = oidn.deviceInt(i, "type");
         if ((type == TypeCpu) != cpu) {
             continue;
@@ -148,14 +189,14 @@ bool openDevice(bool cpu) {
         if (d && !oidn.getError(d, &message)) {
             device = d;
             onCpu = cpu;
-            note("Denoiser: runs on %s \"%s\"", cpu ? "the CPU" : type == TypeHip ? "AMD GPU" : type == TypeCuda ? "Nvidia GPU" : "GPU", label.c_str());
+            note(false, "Denoiser: runs on %s \"%s\"", cpu ? "the CPU" : type == TypeHip ? "AMD GPU" : type == TypeCuda ? "Nvidia GPU" : "GPU", label.c_str());
             return true;
         }
         if (!d) {
             oidn.getError(nullptr, &message);
         }
         failure = message ? message : "unknown error";
-        note("Denoiser: \"%s\" cannot be used: %s", label.c_str(), failure.c_str());
+        note(true, "Denoiser: \"%s\" cannot be used: %s", label.c_str(), failure.c_str());
         if (d) {
             oidn.releaseDevice(d);
         }
@@ -232,12 +273,25 @@ BOOL WINAPI DllMain(HINSTANCE h, DWORD why, void*) {
 
 // ---- the part of Open Image Denoise that Bakery uses. Bakery always asks for CUDA; the best device is used instead.
 API Handle oidnNewDevice(int) {
+    if (device) {
+        return device;
+    }
+    Card card;
+    if (auto get = (int (*)(uint8_t*, uint8_t*, char*, size_t, int*))(void*)shared("bakeryvkCard")) {
+        card.known = get(card.uuid, card.luid, card.name, sizeof(card.name), &card.cpu);
+    }
     char want[8] = {};
     GetEnvironmentVariableA("BAKERYVK_DENOISER", want, sizeof(want));
-    bool cpu = !_stricmp(want, "cpu");
-    if (!device && load() && (cpu || !openDevice(false)) && !openDevice(true)) {
+    bool cpu = card.cpu || !_stricmp(want, "cpu");
+    if (load() && (cpu || !openDevice(false, card))) {
+        if (!cpu) {
+            note(true, "Denoiser: found no GPU that it can use, so it runs on the CPU (AMD runtime: %s)", runtime);
+        }
+        openDevice(true, card);
+    }
+    if (!device) {
         failure = failure.empty() ? "no usable device" : failure;
-        note("Denoiser: %s", failure.c_str());
+        note(true, "Denoiser: %s", failure.c_str());
     }
     if (device) {
         failure.clear();
@@ -320,10 +374,10 @@ API void oidnExecuteFilter(Filter* f) {
     double t = nowMs();
     bool ok = run(*f);
     if (!ok && !onCpu) {
-        note("Denoiser: the GPU failed (%s), continuing on the CPU", failure.c_str());
+        note(true, "Denoiser: the GPU failed (%s), continuing on the CPU", failure.c_str());
         close(*f);
         // The failed device stays open: closing it could wait for work that never ends.
-        if (openDevice(true)) {
+        if (openDevice(true, Card())) {
             failure.clear();
             ok = run(*f);
         }
@@ -334,10 +388,10 @@ API void oidnExecuteFilter(Filter* f) {
     total += nowMs() - t;
     if (ok && !(pieces & (pieces - 1))) {       // 1, 2, 4, 8... keeps the log short
         const Image& m = f->images["output"];
-        note("Denoiser: %u of %zux%zu done, %.0f ms", pieces, m.width, m.height, total);
+        note(false, "Denoiser: %u of %zux%zu done, %.0f ms", pieces, m.width, m.height, total);
     }
     if (!ok) {
-        note("Denoiser: failed: %s", failure.c_str());
+        note(true, "Denoiser: failed: %s", failure.c_str());
     }
 }
 

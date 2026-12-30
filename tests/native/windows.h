@@ -81,6 +81,12 @@ inline bool WriteFile(HANDLE h, const void* p, DWORD n, DWORD* w, void*) {
 inline FILE* _wfopen(const wchar_t* p, const wchar_t* m) {
     return fopen(narrow(p).c_str(), narrow(m).c_str());
 }
+struct SYSTEMTIME {
+    unsigned short wYear, wMonth, wDay, wHour, wMinute, wSecond;
+};
+inline void GetLocalTime(SYSTEMTIME* t) {
+    *t = SYSTEMTIME();
+}
 inline DWORD GetCurrentProcessId() {
     return (DWORD)getpid();
 }

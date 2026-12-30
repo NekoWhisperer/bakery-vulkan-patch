@@ -37,7 +37,79 @@ const std::wstring& cacheDir() {
     return dir;
 }
 
-void logf(const char* fmt, ...) {
+// Small text files that are shared with the window in Unity. They can be missing, damaged or edited by hand.
+static std::string readText(const wchar_t* name) {
+    std::string s;
+    if (cacheDir().empty()) {
+        return s;
+    }
+    if (FILE* f = _wfopen((cacheDir() + L"\\" + name).c_str(), L"rb")) {
+        char b[16384];
+        s.assign(b, fread(b, 1, sizeof(b), f));
+        fclose(f);
+    }
+    return s;
+}
+
+static void writeText(const wchar_t* name, const std::string& s) {
+    if (cacheDir().empty() || readText(name) == s) {
+        return;
+    }
+    std::wstring dst = cacheDir() + L"\\" + name, tmp = dst + L"." + std::to_wstring(GetCurrentProcessId());
+    FILE* f = _wfopen(tmp.c_str(), L"wb");
+    if (!f) {
+        return;
+    }
+    bool ok = fwrite(s.data(), 1, s.size(), f) == s.size();
+    ok = fclose(f) == 0 && ok;
+    if (!ok || !MoveFileExW(tmp.c_str(), dst.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+        DeleteFileW(tmp.c_str());
+    }
+}
+
+static std::vector<std::string> split(const std::string& s, char c) {
+    std::vector<std::string> v(1);
+    for (char x : s) {
+        if (x == c) {
+            v.emplace_back();
+        } else if (x != '\r') {
+            v.back() += x;
+        }
+    }
+    return v;
+}
+
+static Settings readSettings() {
+    Settings v;
+    for (const std::string& line : split(readText(L"settings.txt"), '\n')) {
+        size_t eq = line.find('=');
+        if (eq == std::string::npos) {
+            continue;
+        }
+        std::string key = line.substr(0, eq), value = line.substr(eq + 1);
+        if (key == "gpu") {
+            v.gpu = value == "auto" ? "" : value.substr(0, 64);
+        } else if (key == "gpuName") {
+            v.gpuName = value.substr(0, 256);
+        } else if (key == "log") {
+            v.debug = value == "debug";
+        } else if (key == "denoiser") {
+            v.cpuDenoiser = value == "cpu";
+        }
+    }
+    char b[8] = {};
+    v.debug = v.debug || GetEnvironmentVariableA("BAKERYVK_TRACE", b, sizeof(b)) || (GetEnvironmentVariableA("BAKERYVK_LOG", b, sizeof(b)) == 5 && !strcmp(b, "debug"));
+    return v;
+}
+
+const Settings& settings() {
+    static const Settings s = readSettings();
+    return s;
+}
+
+static char gCard[256];         // for the error lines
+
+static void writeLog(const char* start, const char* fmt, va_list va) {
     static const HANDLE h = []() {
         if (cacheDir().empty()) {
             return INVALID_HANDLE_VALUE;
@@ -53,15 +125,32 @@ void logf(const char* fmt, ...) {
         return;
     }
     char b[4096];
-    int n = snprintf(b, 32, "[%lu] ", (unsigned long)GetCurrentProcessId());
-    va_list va;
-    va_start(va, fmt);
+    int n = std::min(snprintf(b, 512, "[%lu] %s", (unsigned long)GetCurrentProcessId(), start), 511);
     int m = vsnprintf(b + n, sizeof(b) - n - 2, fmt, va);
-    va_end(va);
     n = std::min<int>(n + std::max(m, 0), (int)sizeof(b) - 3);
     b[n++] = '\n';
     DWORD w;
     WriteFile(h, b, n, &w, nullptr);
+}
+
+void logf(const char* fmt, ...) {
+    if (settings().debug) {
+        va_list va;
+        va_start(va, fmt);
+        writeLog("", fmt, va);
+        va_end(va);
+    }
+}
+
+void errorf(const char* fmt, ...) {
+    SYSTEMTIME t;
+    GetLocalTime(&t);
+    char b[400];
+    snprintf(b, sizeof(b), "%04d-%02d-%02d %02d:%02d:%02d ERROR, BakeryVulkan %s on %s: ", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond, kVersion, gCard[0] ? gCard : "no card yet");
+    va_list va;
+    va_start(va, fmt);
+    writeLog(b, fmt, va);
+    va_end(va);
 }
 
 // ---- cache files: a header with a checksum, so that a damaged or cut-off file is never handed to the driver
@@ -170,13 +259,13 @@ std::vector<GpuDeviceInfo>& Gpu::devices() {
     // where another file with this name could be loaded instead.
     HMODULE lib = LoadLibraryExW(L"vulkan-1.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (!lib) {
-        logf("vulkan-1.dll could not be loaded from the Windows system folder (error %lu): the graphics driver has no Vulkan support installed", (unsigned long)GetLastError());
+        errorf("vulkan-1.dll could not be loaded from the Windows system folder (error %lu): the graphics driver has no Vulkan support installed", (unsigned long)GetLastError());
         return list;
     }
     vkGetInstanceProcAddrP = (PFN_vkGetInstanceProcAddr)(void*)GetProcAddress(lib, "vkGetInstanceProcAddr");
     auto create = vkGetInstanceProcAddrP ? (PFN_vkCreateInstance)vkGetInstanceProcAddrP(nullptr, "vkCreateInstance") : nullptr;
     if (!create) {
-        logf("vulkan-1.dll is not a working Vulkan loader");
+        errorf("vulkan-1.dll is not a working Vulkan loader");
         return list;
     }
     VkApplicationInfo ai{VK_STRUCTURE_TYPE_APPLICATION_INFO};
@@ -186,10 +275,10 @@ std::vector<GpuDeviceInfo>& Gpu::devices() {
     ci.pApplicationInfo = &ai;
     VkResult r = create(&ci, nullptr, &gInstance);
     if (r != VK_SUCCESS) {
-        logf("vkCreateInstance failed: %d", (int)r);
+        errorf("vkCreateInstance failed: %d", (int)r);
         return list;
     }
-#define X(n) n = (PFN_##n)vkGetInstanceProcAddrP(gInstance, #n); if (!n) { logf("missing Vulkan function " #n); return list; }
+#define X(n) n = (PFN_##n)vkGetInstanceProcAddrP(gInstance, #n); if (!n) { errorf("missing Vulkan function " #n); return list; }
     VK_INST_FUNCS(X)
 #undef X
     uint32_t n = 0;
@@ -205,6 +294,25 @@ std::vector<GpuDeviceInfo>& Gpu::devices() {
         d.name = pr.deviceName;
         d.vendor = pr.vendorID;
         d.type = pr.deviceType;
+        d.driver = pr.driverVersion;
+        if (pr.apiVersion >= VK_API_VERSION_1_1) {
+            VkPhysicalDeviceIDProperties ids{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES};
+            VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+            p2.pNext = &ids;
+            vkGetPhysicalDeviceProperties2(p, &p2);
+            memcpy(d.uuid, ids.deviceUUID, VK_UUID_SIZE);
+            memcpy(d.luid, ids.deviceLUID, VK_LUID_SIZE);
+            d.hasLuid = ids.deviceLUIDValid;
+        }
+        for (uint8_t x : d.uuid) {
+            char hex[4];
+            snprintf(hex, sizeof(hex), "%02x", x);
+            d.id += hex;
+        }
+        size_t same = std::count_if(list.begin(), list.end(), [&](const GpuDeviceInfo& e) { return !memcmp(e.uuid, d.uuid, VK_UUID_SIZE); });
+        if (same) {
+            d.id += "-" + std::to_string(same + 1);
+        }
         VkPhysicalDeviceMemoryProperties mp;
         vkGetPhysicalDeviceMemoryProperties(p, &mp);
         for (uint32_t i = 0; i < mp.memoryHeapCount; i++) {
@@ -241,17 +349,95 @@ std::vector<GpuDeviceInfo>& Gpu::devices() {
     std::stable_sort(list.begin(), list.end(), [&](const GpuDeviceInfo& a, const GpuDeviceInfo& b) {
         return rank(a) != rank(b) ? rank(a) < rank(b) : a.memory > b.memory;
     });
-    char want[128] = {};
-    DWORD wn = GetEnvironmentVariableA("BAKERYVK_DEVICE", want, sizeof(want));
-    if (wn && wn < sizeof(want)) {
-        std::stable_partition(list.begin(), list.end(), [&](const GpuDeviceInfo& d) { return d.usable && strstr(d.name.c_str(), want); });
-    }
     for (auto& d : list) {
         if (!d.usable) {
             logf("GPU \"%s\" cannot be used: %s", d.name.c_str(), d.why.c_str());
         }
     }
     return list;
+}
+
+static void saveSpeeds(const std::vector<GpuDeviceInfo>& list) {
+    std::string s;
+    for (const GpuDeviceInfo& d : list) {
+        if (d.speed) {
+            s += d.id + " " + std::to_string(d.driver) + " " + std::to_string((long long)d.speed) + "\n";
+        }
+    }
+    writeText(L"speed.txt", s);
+}
+
+// The window in Unity shows this list. The first card is the one in use.
+static void saveList(const std::vector<GpuDeviceInfo>& list) {
+    std::string s = std::string("version\t") + kVersion + "\n";
+    for (size_t i = 0; i < list.size(); i++) {
+        const GpuDeviceInfo& d = list[i];
+        s += "gpu\t" + d.id + "\t" + (d.usable ? "1" : "0") + "\t" + (i == 0 && d.usable ? "1" : "0") + "\t" + std::to_string(d.memory >> 20) + "\t" + std::to_string((long long)d.speed) + "\t" + d.name + "\t" + d.why + "\n";
+    }
+    writeText(L"gpus.txt", s);
+}
+
+void chooseDevice(std::vector<GpuDeviceInfo>& list, double (*test)(const GpuDeviceInfo&)) {
+    static bool done;
+    if (done) {
+        return;
+    }
+    done = true;
+    for (const std::string& line : split(readText(L"speed.txt"), '\n')) {
+        std::vector<std::string> v = split(line, ' ');
+        for (GpuDeviceInfo& d : list) {
+            if (v.size() == 3 && v[0] == d.id && v[1] == std::to_string(d.driver)) {
+                d.speed = atof(v[2].c_str());
+            }
+        }
+    }
+    auto first = [&](auto wanted) {
+        auto it = std::find_if(list.begin(), list.end(), [&](const GpuDeviceInfo& d) { return d.usable && wanted(d); });
+        if (it == list.end()) {
+            return false;
+        }
+        std::rotate(list.begin(), it, it + 1);
+        return true;
+    };
+    char want[128] = {};
+    DWORD wn = GetEnvironmentVariableA("BAKERYVK_DEVICE", want, sizeof(want));
+    bool chosen = wn && wn < sizeof(want) && first([&](const GpuDeviceInfo& d) { return strstr(d.name.c_str(), want) != nullptr; });
+    if (!chosen && !settings().gpu.empty()) {
+        chosen = first([&](const GpuDeviceInfo& d) { return d.id == settings().gpu; });
+        if (!chosen) {
+            errorf("the chosen card \"%s\" is not there or cannot be used, so the card is chosen automatically", settings().gpuName.c_str());
+        }
+    }
+    // A software device only counts if there is nothing else.
+    auto counts = [](const GpuDeviceInfo& d) { return d.usable && d.type != VK_PHYSICAL_DEVICE_TYPE_CPU; };
+    char b[4];
+    bool all = GetEnvironmentVariableA("BAKERYVK_TESTCARDS", b, sizeof(b));     // from the button in the window
+    if (all || (!chosen && std::count_if(list.begin(), list.end(), counts) > 1)) {
+        for (GpuDeviceInfo& d : list) {
+            if (!counts(d) || d.speed) {
+                continue;
+            }
+            // Saved as failed before the test starts: if the driver crashes, the next start does not try it again.
+            d.speed = -1;
+            saveSpeeds(list);
+            try {
+                d.speed = std::max(1.0, test(d));
+                logf("speed test: \"%s\" traces %.1f million rays per second", d.name.c_str(), d.speed / 1e6);
+            } catch (std::exception& e) {
+                errorf("the speed test on \"%s\" failed: %s", d.name.c_str(), e.what());
+            }
+            saveSpeeds(list);
+        }
+    }
+    if (!chosen) {
+        std::stable_sort(list.begin(), list.end(), [&](const GpuDeviceInfo& a, const GpuDeviceInfo& b) {
+            return (counts(a) ? a.speed : -2) > (counts(b) ? b.speed : -2);
+        });
+    }
+    if (!list.empty() && list[0].usable) {
+        snprintf(gCard, sizeof(gCard), "\"%s\"", list[0].name.c_str());
+    }
+    saveList(list);
 }
 
 // Goes through the empty constructor, so that the destructor also runs when an error ends this one early.

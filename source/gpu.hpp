@@ -39,7 +39,17 @@ struct GpuError : std::runtime_error {
     GpuError(const std::string& s, VkResult c) : std::runtime_error(s), code(c) {}
 };
 
-void logf(const char* fmt, ...);
+extern const char* const kVersion;
+
+// What the window in Unity's Bakery menu saved. Read once by each process, so a change counts from the next bake step on.
+struct Settings {
+    std::string gpu, gpuName;       // ID of the chosen card; empty: the fastest one
+    bool debug = false;             // log everything, not only errors
+    bool cpuDenoiser = false;
+};
+const Settings& settings();
+void logf(const char* fmt, ...);    // only written in debug mode
+void errorf(const char* fmt, ...);  // always written, with the version and the card
 const std::wstring& cacheDir();
 uint64_t hash64(const void* p, size_t n, uint64_t h = 14695981039346656037ull);
 // A missing, damaged or outdated cache file gives an empty result.
@@ -73,6 +83,11 @@ struct GpuDeviceInfo {
     uint32_t vendor = 0;
     VkPhysicalDeviceType type = VK_PHYSICAL_DEVICE_TYPE_OTHER;
     uint64_t memory = 0;
+    uint32_t driver = 0;
+    std::string id;                                     // stays the same after a restart
+    uint8_t uuid[VK_UUID_SIZE] = {}, luid[VK_LUID_SIZE] = {};
+    bool hasLuid = false;
+    double speed = 0;                                   // rays per second; 0: not tested, negative: failed
     bool usable = false;
     std::string why;                                    // reason if not usable
 };
@@ -84,6 +99,9 @@ struct Priority {
     double pieceMs;         // aimed length of one piece of GPU work
     int inFlight;           // pieces handed to the GPU at once; with more than one it does not idle in between
 };
+// Puts the card to use first. test measures one that has no saved result yet, and may throw.
+double speedTest(const GpuDeviceInfo& d);           // in optix6.cpp
+void chooseDevice(std::vector<GpuDeviceInfo>& list, double (*test)(const GpuDeviceInfo&));
 const Priority& bakeryPriority();       // from the settings file of the running bake
 
 struct Gpu {

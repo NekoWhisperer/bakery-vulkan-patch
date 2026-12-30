@@ -1,0 +1,45 @@
+# Builds the .unitypackage and the .zip from source and puts them into a draft release. A draft is only visible to
+# people who can write to the repository. Test the files, then publish it on the Releases page.
+# Runs when a version tag such as v0.8.0 is pushed, or by hand: Actions > Release > Run workflow.
+name: Release
+on:
+  push:
+    tags: ["v[0-9]*"]
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the compiler
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y g++-mingw-w64-x86-64-posix binutils-mingw-w64-x86-64 cmake ninja-build unzip
+      - name: Build
+        run: tools/build_release.sh
+      - name: Make the draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          tag=v$(cat out/version.txt)
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "$tag" ]; then
+              echo "::error::The tag is $GITHUB_REF_NAME, but the source code says $tag"
+              exit 1
+          fi
+          files=(out/*.unitypackage out/*.zip out/SHA256SUMS-*.txt)
+          if draft=$(gh release view "$tag" --json isDraft --jq .isDraft 2>/dev/null); then
+              if [ "$draft" != true ]; then
+                  echo "::error::Release $tag is published already"
+                  exit 1
+              fi
+              gh release upload "$tag" "${files[@]}" --clobber
+          else
+              gh release create "$tag" "${files[@]}" --draft --target "$GITHUB_SHA" --title "BakeryVulkan $tag" \
+                  --notes "Import the .unitypackage in Unity, or copy the files from the .zip by hand. See README.md."
+          fi

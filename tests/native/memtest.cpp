@@ -4,6 +4,7 @@
 //        memtest <folder> loop <count>                                   repeat without failures and watch the memory use
 //        memtest <folder> terrain <size>                                 a height field with size x size squares
 //        memtest <folder> misuse                                         wrong handles order, sizes, counts and ids
+//        memtest <folder> speed <cases>                                  the speed test, with failing calls and allocations
 // Every Vulkan object and memory range is tracked: leaks, double frees, overlaps and use after free are reported.
 // MEMTEST_AMD=1 offers the driver's memory as on a discrete AMD card: a type that the CPU cannot see comes first.
 #define VK_NO_PROTOTYPES
@@ -780,6 +781,8 @@ static void terrain(int n) {
     rtContextDestroy(t.c);
 }
 
+double runSpeedTest();      // speed.cpp
+
 int main(int argc, char** argv) {
     if (argc < 3 || chdir(argv[1])) {
         printf("see the first lines of memtest.cpp\n");
@@ -835,6 +838,40 @@ int main(int argc, char** argv) {
         (void)first;
     } else if (mode == "terrain") {
         terrain((int)arg(3, 1024));
+    } else if (mode == "speed") {
+        // the speed test, with each Vulkan call and some allocations failing once
+        auto run = [&]() {
+            uint64_t before = gLiveBytes;
+            runs++;
+            gArmed = true;
+            try {
+                if (runSpeedTest() <= 0) {
+                    PROBLEM("no speed");
+                }
+            } catch (std::exception&) {
+                reported++;
+            }
+            gArmed = false;
+            gVkLeft = -1;
+            gNewLeft = -1;
+            if (gLiveBytes != before) {
+                PROBLEM("GPU memory is still in use");
+            }
+        };
+        gVkCount = 0;
+        gNewCount = 0;
+        run();
+        long c = gVkCount, a = gNewCount;
+        printf("clean speed test: %ld Vulkan calls, %ld allocations, %d failed\n", c, a, reported);
+        for (long n = 0; n < c; n++) {
+            gVkLeft = n;
+            run();
+        }
+        std::mt19937_64 rnd(1);
+        for (long n = 0; n < arg(3, 100); n++) {
+            gNewLeft = (long)(rnd() % (uint64_t)a);
+            run();
+        }
     } else if (mode == "misuse") {
         misuse();
     }

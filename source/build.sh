@@ -11,6 +11,6 @@ for f in ptx gpu optix6; do
     $CXX -std=c++17 -O2 -fstack-protector-strong -c $f.cpp -o $f.o -I"$GLSLANG" -I"$GLSLANG_BUILD/include" -I"$VULKAN_HEADERS/include"
 done
 G=$GLSLANG_BUILD
-$CXX -shared -static -s -o optix.6.0.0.dll ptx.o gpu.o optix6.o version.o $G/glslang/libglslang-default-resource-limits.a $G/SPIRV/libSPIRV.a \
+$CXX -shared -static -s -Wl,--no-insert-timestamp -o optix.6.0.0.dll ptx.o gpu.o optix6.o version.o $G/glslang/libglslang-default-resource-limits.a $G/SPIRV/libSPIRV.a \
     $G/glslang/libglslang.a $G/glslang/libMachineIndependent.a $G/glslang/libGenericCodeGen.a $G/glslang/OSDependent/Windows/libOSDependent.a
-$CXX -std=c++17 -O2 -fstack-protector-strong -shared -static -s -o OIDN2.dll oidn2.cpp version_oidn2.o
+$CXX -std=c++17 -O2 -fstack-protector-strong -shared -static -s -Wl,--no-insert-timestamp -o OIDN2.dll oidn2.cpp version_oidn2.o

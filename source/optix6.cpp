@@ -6,6 +6,7 @@
 #include "SPIRV/GlslangToSpv.h"
 #include <windows.h>
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <deque>
@@ -13,7 +14,7 @@
 #include <set>
 #include <sstream>
 
-static const char* kVersion = "0.7.0";
+const char* const kVersion = "0.8.0";
 typedef size_t RTsize;
 enum RTresult {
     RT_SUCCESS = 0, RT_ERROR_INVALID_CONTEXT = 0x500, RT_ERROR_INVALID_VALUE = 0x501, RT_ERROR_MEMORY_ALLOCATION_FAILED = 0x502,
@@ -662,7 +663,7 @@ struct Ctx : Obj {
             s.setEnvClient(glslang::EShClientVulkan, glslang::EShTargetVulkan_1_2);
             s.setEnvTarget(glslang::EShTargetSpv, glslang::EShTargetSpv_1_5);
             if (!s.parse(GetDefaultResources(), 460, false, EShMsgDefault)) {
-                logf("shader compile error: %.2000s", s.getInfoLog());
+                errorf("shader compile error: %.2000s", s.getInfoLog());
                 throw std::runtime_error("internal shader compile error, see the BakeryVulkan log");
             }
             glslang::TProgram p;
@@ -1380,12 +1381,151 @@ struct Ctx : Obj {
     }
 };
 
+// ---------------------------------------------------------------- speed test
+
+static const char* kSpeedShader = R"(#version 460
+#extension GL_EXT_ray_query : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(buffer_reference, std430) buffer Out {
+    uint hits;
+};
+layout(push_constant) uniform Pc {
+    uvec2 scene;
+    uvec2 result;
+    uint rays;
+} pc;
+uint seed;
+float rnd() {
+    seed = seed * 747796405u + 2891336453u;
+    uint w = ((seed >> ((seed >> 28) + 4u)) ^ seed) * 277803737u;
+    return float((w >> 22) ^ w) / 4294967296.0;
+}
+void main() {
+    seed = gl_GlobalInvocationID.y * 65536u + gl_GlobalInvocationID.x;
+    uint n = 0u;
+    for (uint i = 0u; i < pc.rays; i++) {
+        vec3 from = vec3(rnd() * 256.0, 4.5 + rnd(), rnd() * 256.0);
+        float y = rnd() * 2.0 - 1.0, a = rnd() * 6.2831853, r = sqrt(1.0 - y * y);
+        rayQueryEXT q;
+        rayQueryInitializeEXT(q, accelerationStructureEXT(pc.scene), gl_RayFlagsOpaqueEXT, 0xff, from, 0.001, vec3(cos(a) * r, y, sin(a) * r), 1e6);
+        while (rayQueryProceedEXT(q)) {
+        }
+        n += rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionNoneEXT ? 0u : 1u;
+    }
+    atomicAdd(Out(pc.result).hits, n);
+}
+)";
+
+// Rays per second in a small hilly scene, like bounce light on a terrain.
+double speedTest(const GpuDeviceInfo& d) {
+    Ctx c(d);
+    Gpu& gpu = c.gpu;
+    const uint32_t kGrid = 256, kSide = 256;
+    std::vector<float> v;
+    std::vector<uint32_t> ix;
+    for (uint32_t z = 0; z <= kGrid; z++) {
+        for (uint32_t x = 0; x <= kGrid; x++) {
+            v.insert(v.end(), {(float)x, 3 * sinf(x * 0.21f) * cosf(z * 0.17f) + sinf(x * 1.3f + z * 0.9f), (float)z});
+            if (x < kGrid && z < kGrid) {
+                uint32_t a = z * (kGrid + 1) + x, b = a + kGrid + 1;
+                ix.insert(ix.end(), {a, b, a + 1, a + 1, b, b + 1});
+            }
+        }
+    }
+    struct Freed {
+        Ctx& c;
+        AccelStruct blas, tlas;
+        VkPipeline pipe = VK_NULL_HANDLE;
+        explicit Freed(Ctx& ctx) : c(ctx) {}
+        ~Freed() {
+            vkDeviceWaitIdle(c.gpu.dev);
+            c.freeAs(tlas);
+            c.freeAs(blas);
+            vkDestroyPipeline(c.gpu.dev, pipe, nullptr);
+            c.gpu.pcacheDirty = false;      // the cache file belongs to the card that bakes
+        }
+    };
+    const VkBufferUsageFlags in = VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    ScopedBuffer vb(gpu, v.size() * 4, in, Gpu::Local), ib(gpu, ix.size() * 4, in, Gpu::Local), inst(gpu, sizeof(VkAccelerationStructureInstanceKHR), in, Gpu::Local);
+    ScopedBuffer result(gpu, 16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, Gpu::Local);
+    Freed f(c);
+    gpu.upload(vb.b, v.data(), v.size() * 4);
+    gpu.upload(ib.b, ix.data(), ix.size() * 4);
+    VkAccelerationStructureGeometryKHR g{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR};
+    g.flags = VK_GEOMETRY_OPAQUE_BIT_KHR;
+    g.geometryType = VK_GEOMETRY_TYPE_TRIANGLES_KHR;
+    auto& t = g.geometry.triangles;
+    t.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_TRIANGLES_DATA_KHR;
+    t.vertexFormat = VK_FORMAT_R32G32B32_SFLOAT;
+    t.vertexData.deviceAddress = vb.b.addr;
+    t.vertexStride = 12;
+    t.maxVertex = (uint32_t)v.size() / 3 - 1;
+    t.indexType = VK_INDEX_TYPE_UINT32;
+    t.indexData.deviceAddress = ib.b.addr;
+    f.blas = c.buildAs(VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR, g, (uint32_t)ix.size() / 3);
+    VkAccelerationStructureInstanceKHR is{};
+    is.transform.matrix[0][0] = is.transform.matrix[1][1] = is.transform.matrix[2][2] = 1;
+    is.mask = 0xff;
+    is.accelerationStructureReference = f.blas.addr;
+    gpu.upload(inst.b, &is, sizeof(is));
+    VkAccelerationStructureGeometryKHR tg{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR};
+    tg.geometryType = VK_GEOMETRY_TYPE_INSTANCES_KHR;
+    tg.geometry.instances.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_INSTANCES_DATA_KHR;
+    tg.geometry.instances.data.deviceAddress = inst.b.addr;
+    f.tlas = c.buildAs(VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR, tg, 1);
+    struct {
+        uint64_t scene, result;
+        uint32_t rays;
+    } pc{f.tlas.addr, result.b.addr, 1};
+    VkPushConstantRange range{VK_SHADER_STAGE_COMPUTE_BIT, 0, 20};
+    VkPipelineLayoutCreateInfo pl{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+    pl.pushConstantRangeCount = 1;
+    pl.pPushConstantRanges = &range;
+    vkMake(vkCreatePipelineLayout, gpu.dev, pl, c.pipeLayout, "vkCreatePipelineLayout");     // the context frees it
+    f.pipe = c.compile(kSpeedShader);
+    for (bool warm = false;; warm = true) {
+        VkCommandBuffer cmd = gpu.begin();
+        vkCmdFillBuffer(cmd, result.b.buf, 0, VK_WHOLE_SIZE, 0);
+        VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, f.pipe);
+        vkCmdPushConstants(cmd, c.pipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 20, &pc);
+        vkCmdDispatch(cmd, kSide / 8, kSide / 8, 1);
+        double t0 = nowMs();
+        gpu.submit();
+        double ms = std::max(nowMs() - t0, 0.01), rays = (double)kSide * kSide * pc.rays;
+        // the first run only wakes the card up
+        if (warm && (ms > 60 || pc.rays >= 1u << 15)) {
+            uint32_t hits = 0;
+            gpu.download(result.b, &hits, 4);
+            // about half of the rays point at the ground
+            if (hits < rays * 0.25 || hits > rays * 0.75) {
+                throw std::runtime_error("the card traces rays wrongly");
+            }
+            return rays * 1000 / ms;
+        }
+        // more work for the next run, aiming at 100 ms: a long one makes the desktop stutter
+        pc.rays = (uint32_t)std::min({pc.rays * 8.0, std::max(1.0, pc.rays * 100 / ms), 32768.0});
+    }
+}
+
+// The card to use comes first.
+static std::vector<GpuDeviceInfo>& cards() {
+    auto& d = Gpu::devices();
+    chooseDevice(d, speedTest);
+    return d;
+}
+
 // ---------------------------------------------------------------- C API
 
 static std::string gCreateError = "No Vulkan GPU with ray tracing support was found";
 
 static RTresult failure(Ctx* c, const char* fn, const std::string& e, RTresult code) {
-    logf("%s: %s", fn, e.c_str());
+    errorf("%s: %s", fn, e.c_str());
     if (c) {
         c->error = e;
     } else {
@@ -1423,7 +1563,7 @@ static RTresult rejected(const char* fn, const char* condition) {
     static int count = 0;
     if (count < 20) {
         count++;
-        logf("%s: invalid value, needs %s", fn, condition);
+        errorf("%s: invalid value, needs %s", fn, condition);
     }
     return RT_ERROR_INVALID_VALUE;
 }
@@ -1449,7 +1589,7 @@ API rtContextCreate(Ctx** out) {
     NEED(out);
     return guard("rtContextCreate", nullptr, [&]() {
         double t0 = nowMs();
-        auto& d = Gpu::devices();
+        auto& d = cards();
         if (d.empty() || !d[0].usable) {
             return failure(nullptr, "rtContextCreate", d.empty() ? "No Vulkan GPU was found. Update your graphics driver." : "GPU \"" + d[0].name + "\": " + d[0].why, RT_ERROR_NO_DEVICE);
         }
@@ -1502,13 +1642,13 @@ API rtDeviceGetDeviceCount(unsigned* n) {
     NEED(n);
     *n = 0;
     return guard("rtDeviceGetDeviceCount", nullptr, [&]() {
-        auto& d = Gpu::devices();
+        auto& d = cards();
         *n = !d.empty() && d[0].usable ? 1 : 0;
         return RT_SUCCESS;
     });
 }
 static RTresult deviceAttribute(int attr, RTsize size, void* p) {
-    auto& d = Gpu::devices();
+    auto& d = cards();
     if (d.empty() || !d[0].usable) {
         return RT_ERROR_NO_DEVICE;
     }
@@ -1863,9 +2003,29 @@ API rtBufferGetDevicePointer(Buffer* b, int, void** p) {
     });
 }
 
-// oidn2.cpp writes its lines to the same log with this
-extern "C" __declspec(dllexport) void bakeryvkLog(const char* text) {
-    logf("%s", text);
+// ---- for oidn2.cpp, which shares the log, the settings and the choice of the card
+extern "C" __declspec(dllexport) void bakeryvkLog(const char* text, int isError) {
+    if (isError) {
+        errorf("%s", text);
+    } else {
+        logf("%s", text);
+    }
+}
+// Returns 0 without a card, 1 with one, 2 if its LUID is valid too. cpu: the settings ask for the CPU.
+extern "C" __declspec(dllexport) int bakeryvkCard(uint8_t* uuid, uint8_t* luid, char* name, size_t nameSize, int* cpu) {
+    try {
+        *cpu = settings().cpuDenoiser;
+        auto& d = cards();
+        if (d.empty() || !d[0].usable) {
+            return 0;
+        }
+        memcpy(uuid, d[0].uuid, VK_UUID_SIZE);
+        memcpy(luid, d[0].luid, VK_LUID_SIZE);
+        snprintf(name, nameSize, "%s", d[0].name.c_str());
+        return d[0].hasLuid ? 2 : 1;
+    } catch (...) {
+        return 0;
+    }
 }
 static void erase(Ctx* c, Obj* o) {
     for (auto& p : c->objs) {

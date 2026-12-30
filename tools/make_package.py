@@ -1,48 +1,67 @@
-"""Builds the .unitypackage in the same tar and gzip layout as Bakery's own package.
+"""Builds the .unitypackage, and a zip with the same files for installing by hand.
 
-usage: make_package.py <existing BakeryVulkan .unitypackage> <output .unitypackage>
-Asset IDs and .meta files come from the existing package; file contents come from this repository.
-Files that the existing package does not have get an ID made from their path, so it is the same in every build.
+usage: make_package.py <output .unitypackage> <output .zip>
+Needs the DLLs in Assets/BakeryVulkan/Files and third_party (see build_release.sh). Needs no file of Bakery.
+Every asset ID (GUID) is fixed: either listed here, or made from the path.
 """
 import hashlib
 import os
 import struct
 import sys
-import tarfile
+import zipfile
 import zlib
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 MTIME = 1767000000
+OWN = "Assets/BakeryVulkan/"
+BAKERY = "Assets/Editor/x64/Bakery/"
 FILES = {
-    "Assets/Editor/x64/Bakery/optix.6.0.0.dll": "Assets/Editor/x64/Bakery/optix.6.0.0.dll",
-    "Assets/Editor/x64/Bakery/optix.1.dll": "Assets/Editor/x64/Bakery/optix.1.dll",
-    "Assets/Editor/x64/Bakery/OIDN2.dll": "Assets/Editor/x64/Bakery/OIDN2.dll",
-    "Assets/Editor/x64/Bakery/cudart64_91.dll": "Assets/Editor/x64/Bakery/cudart64_91.dll",
-    "Assets/BakeryVulkan/README.md": "README.md",
-    "Assets/BakeryVulkan/LICENSE-glslang.txt": "licenses/glslang.txt",
-    "Assets/BakeryVulkan/LICENSE-Vulkan-Headers.txt": "licenses/Vulkan-Headers-Apache-2.0.txt",
-    "Assets/BakeryVulkan/LICENSE-SPIRV-Headers.txt": "licenses/SPIRV-Headers.txt",
-    "Assets/BakeryVulkan/LICENSE-GCC-runtime.txt": "licenses/gcc-runtime.txt",
-    "Assets/BakeryVulkan/LICENSE-MinGW-w64.txt": "licenses/mingw-w64-runtime.txt",
-    "Assets/BakeryVulkan/LICENSE-OpenImageDenoise.txt": "licenses/OpenImageDenoise-Apache-2.0.txt",
-    "Assets/BakeryVulkan/LICENSE-OpenImageDenoise-third-party.txt": "licenses/OpenImageDenoise-third-party.txt",
-    "Assets/BakeryVulkan/LICENSE-oneTBB-third-party.txt": "licenses/oneTBB-third-party.txt",
+    OWN + "README.md": "README.md",
+    OWN + "LICENSE.txt": "LICENSE",
+    OWN + "NOTICE.txt": "NOTICE",
+    OWN + "LICENSE-glslang.txt": "licenses/glslang.txt",
+    OWN + "LICENSE-Vulkan-Headers.txt": "licenses/Vulkan-Headers-Apache-2.0.txt",
+    OWN + "LICENSE-SPIRV-Headers.txt": "licenses/SPIRV-Headers.txt",
+    OWN + "LICENSE-GCC-runtime.txt": "licenses/gcc-runtime.txt",
+    OWN + "LICENSE-MinGW-w64.txt": "licenses/mingw-w64-runtime.txt",
+    OWN + "LICENSE-OpenImageDenoise.txt": "licenses/OpenImageDenoise-Apache-2.0.txt",
+    OWN + "LICENSE-OpenImageDenoise-third-party.txt": "licenses/OpenImageDenoise-third-party.txt",
+    OWN + "LICENSE-oneTBB-third-party.txt": "licenses/oneTBB-third-party.txt",
 }
-# made by tools/get_oidn.sh
+# made by get_oidn.sh
 for version in ("2.4.1", "2.5.1"):
     for part in ("OpenImageDenoise", "OpenImageDenoise_core", "OpenImageDenoise_device_cpu", "OpenImageDenoise_device_hip",
                  "OpenImageDenoise_device_cuda", "tbb12"):
-        FILES["Assets/Editor/x64/Bakery/oidn-%s/%s.dll" % (version, part)] = "third_party/oidn-%s/%s.dll" % (version, part)
-# files of Bakery that this package replaces keep Bakery's IDs
-BAKERY_IDS = {
-    "Assets/Editor/x64/Bakery/optix.1.dll": "c02dbbbfa50b4d24bb80c38630c51d64",
-    "Assets/Editor/x64/Bakery/OIDN2.dll": "c633e674fadeb1b49ae5667d4c15eaea",
-    "Assets/Editor/x64/Bakery/cudart64_91.dll": "76bf0bd45bbd4f34598f7ce6ac52f5e9",
+        FILES[BAKERY + "oidn-%s/%s.dll" % (version, part)] = "third_party/oidn-%s/%s.dll" % (version, part)
+# Unity puts these into Bakery's folder itself, after it has saved the original files
+UNITY_ONLY = {OWN + p: OWN + p for p in ("Editor/BakeryVulkanFiles.cs", "Editor/BakeryVulkanWindow.cs", "Files/optix.bytes", "Files/oidn2.bytes")}
+# for installing by hand, under Bakery's names
+ZIP_ONLY = {
+    BAKERY + "optix.6.0.0.dll": OWN + "Files/optix.bytes",
+    BAKERY + "optix.1.dll": OWN + "Files/optix.bytes",
+    BAKERY + "OIDN2.dll": OWN + "Files/oidn2.bytes",
+    BAKERY + "cudart64_91.dll": OWN + "Files/oidn2.bytes",
 }
+# The first packages gave these files other IDs than the ones made from the path.
+IDS = {
+    OWN[:-1]: "cd452d8a894d58b083f1b52e2b5e69c4",
+    OWN + "LICENSE-Vulkan-Headers.txt": "c2d07270c3bc5f5e95074c0e5c9eac9b",
+    OWN + "LICENSE-glslang.txt": "289ee957d78f57ad8aea2ad13d8469fd",
+    OWN + "README.md": "945b320b1252521fa9756d35777d04f6",
+}
+
+END = "  userData: \n  assetBundleName: \n  assetBundleVariant: \n"
+TEXT_META = "TextScriptImporter:\n  externalObjects: {}\n" + END
+FOLDER_META = "folderAsset: yes\nDefaultImporter:\n  externalObjects: {}\n" + END
+SCRIPT_META = """MonoImporter:
+  externalObjects: {}
+  serializedVersion: 2
+  defaultReferences: []
+  executionOrder: 0
+  icon: {instanceID: 0}
+""" + END
 # Off for the editor and for every build: only Bakery's denoiser loads these, and both versions use the same file names.
-PLUGIN_OFF_META = """fileFormatVersion: 2
-guid: %s
-PluginImporter:
+PLUGIN_OFF_META = """PluginImporter:
   serializedVersion: 2
   iconMap: {}
   executionOrder: {}
@@ -62,18 +81,7 @@ PluginImporter:
         enabled: 0
         settings:
           DefaultValueInitialized: true
-  userData: 
-  assetBundleName: 
-  assetBundleVariant: 
-"""
-TEXT_META = """fileFormatVersion: 2
-guid: %s
-TextScriptImporter:
-  externalObjects: {}
-  userData: 
-  assetBundleName: 
-  assetBundleVariant: 
-"""
+""" + END
 
 
 def header(name, size, kind, mode):
@@ -92,39 +100,50 @@ def header(name, size, kind, mode):
     return bytes(b)
 
 
-def main():
-    source = tarfile.open(sys.argv[1])
-    members = [(m.name.rstrip("/"), None if m.isdir() else source.extractfile(m).read()) for m in source]
-    paths = {n.split("/")[0]: d.split(b"\n")[0].decode() for n, d in members if n.endswith("/pathname")}
-    for path in FILES:
-        if path not in paths.values():
-            guid = BAKERY_IDS.get(path) or hashlib.md5(path.encode()).hexdigest()
-            meta = (TEXT_META % guid).encode()
-            if "/oidn-" in path:
-                meta = (PLUGIN_OFF_META % guid).encode()
-            elif path.endswith(".dll"):
-                # the same import settings as for the DLL that is in the package already
-                model = [n for n, p in paths.items() if p.endswith(".dll")][0]
-                meta = dict(members)[model + "/asset.meta"].replace(model.encode(), guid.encode())
-            paths[guid] = path
-            members += [(guid, None), (guid + "/asset", b""), (guid + "/asset.meta", meta),
-                        (guid + "/pathname", path.encode() + b"\n00")]
-    out = b""
-    for name, data in members:
-        if data is None:
-            out += header(name, 0, b"5", 0o755)
-            continue
-        own = FILES.get(paths[name.split("/")[0]])
-        if name.endswith("/asset") and own:
-            with open(os.path.join(ROOT, own), "rb") as f:
-                data = f.read()
-        out += header(name, len(data), b"0", 0o644) + data + b"\0" * (-len(data) % 512)
-    out += b"\0" * 1024
-    out += b"\0" * (-len(out) % 10240)
+def read(path):
+    with open(os.path.join(ROOT, path), "rb") as f:
+        return f.read()
+
+
+def unity_package(path):
     z = zlib.compressobj(9, zlib.DEFLATED, -15)
-    with open(sys.argv[2], "wb") as f:
-        f.write(b"\x1f\x8b\x08\0" + struct.pack("<I", MTIME) + b"\x02\x03" + z.compress(out) + z.flush())
-        f.write(struct.pack("<II", zlib.crc32(out), len(out)))
+    crc = size = 0
+    with open(path, "wb") as f:
+        f.write(b"\x1f\x8b\x08\0" + struct.pack("<I", MTIME) + b"\x02\x03")
+
+        def put(data):
+            nonlocal crc, size
+            crc = zlib.crc32(data, crc)
+            size += len(data)
+            f.write(z.compress(data))
+
+        def member(name, data):
+            put(header(name, len(data), b"0", 0o644) + data + b"\0" * (-len(data) % 512))
+
+        for asset, own in [(OWN[:-1], None)] + sorted({**FILES, **UNITY_ONLY}.items()):
+            guid = IDS.get(asset) or hashlib.md5(asset.encode()).hexdigest()
+            meta = FOLDER_META if own is None else SCRIPT_META if asset.endswith(".cs") else PLUGIN_OFF_META if asset.endswith(".dll") else TEXT_META
+            put(header(guid, 0, b"5", 0o755))
+            if own:
+                member(guid + "/asset", read(own))
+            member(guid + "/asset.meta", ("fileFormatVersion: 2\nguid: %s\n%s" % (guid, meta)).encode())
+            member(guid + "/pathname", asset.encode() + b"\n00")
+        put(b"\0" * 1024)
+        put(b"\0" * (-size % 10240))
+        f.write(z.flush() + struct.pack("<II", crc, size & 0xffffffff))
 
 
-main()
+def plain_zip(path):
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as z:
+        for name, own in sorted({**{k.replace(OWN, ""): v for k, v in FILES.items()}, **ZIP_ONLY}.items()):
+            info = zipfile.ZipInfo(name, (2026, 1, 1, 0, 0, 0))
+            info.compress_type = zipfile.ZIP_DEFLATED
+            info.external_attr = 0o644 << 16
+            z.writestr(info, read(own))
+
+
+if __name__ == "__main__":
+    if len(sys.argv) != 3:
+        sys.exit(__doc__)
+    unity_package(sys.argv[1])
+    plain_zip(sys.argv[2])

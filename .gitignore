@@ -4,3 +4,4 @@
 *.zip
 /source/OIDN2.dll
 /third_party/
+/out/
