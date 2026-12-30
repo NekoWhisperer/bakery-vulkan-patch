@@ -177,6 +177,68 @@ public class BakeryVulkanWindow : EditorWindow {
         }
     }
 
+    // Bakery's detection only says "no" if a denoiser fails. This runs the same test on a copy of the image, and says why.
+    static string TestDenoiser(string exe) {
+        // Unity ignores files whose name ends with "~". A relative path works with every user and folder name.
+        const string copy = "hwtestdata/BakeryVulkan-test.lz4~";
+        string folder = Path.GetFullPath(BakeryVulkanFiles.BakeryFolder), image = Path.Combine(folder, copy);
+        string source = Path.Combine(folder, "hwtestdata/image.lz4");
+        if (!File.Exists(source)) {
+            return "Bakery's test image hwtestdata/image.lz4 is missing. Import it from Bakery's package again.";
+        }
+        File.Copy(source, image, true);
+        try {
+            ProcessStartInfo info = new ProcessStartInfo();
+            info.FileName = Path.Combine(folder, exe);
+            info.Arguments = "c " + copy + " " + copy + " 16 0";
+            info.WorkingDirectory = folder;
+            info.UseShellExecute = false;
+            info.CreateNoWindow = true;
+            using (Process p = Process.Start(info)) {
+                if (!p.WaitForExit(kTestSeconds * 1000)) {
+                    p.Kill();
+                    return "took too long and was stopped. Look at log.txt.";
+                }
+                switch (p.ExitCode) {
+                case 0:
+                    return "works";
+                case unchecked((int)0xC0000135):
+                    string missing = "";
+                    foreach (string name in new string[] {"nvcuda.dll", "cudart64_91.dll", "OIDN2.dll", "OpenImageDenoise.dll", "tbb.dll"}) {
+                        if (!File.Exists(Path.Combine(folder, name))) {
+                            missing += " " + name;
+                        }
+                    }
+                    return "cannot start, a DLL is missing:" + (missing == "" ? " not one in Bakery's folder" : missing);
+                case unchecked((int)0xC0000139):
+                    return "cannot start, a DLL has the wrong version";
+                case 244:
+                    return "cannot read Bakery's test image. Import hwtestdata/image.lz4 from Bakery's package again.";
+                }
+                return "failed with error " + p.ExitCode + ". Look at log.txt.";
+            }
+        } finally {
+            File.Delete(image);
+        }
+    }
+
+    void TestDenoisers() {
+        string text = "";
+        foreach (string name in new string[] {"OpenImageDenoise", "OpenImageDenoise2"}) {
+            EditorUtility.DisplayProgressBar("BakeryVulkan", "Testing " + name, 0.5f);
+            try {
+                text += name + ": " + TestDenoiser(name == "OpenImageDenoise" ? "denoiserOIDN.exe" : "denoiserOIDN2.exe") + "\n";
+            } catch (Exception e) {
+                text += name + ": the test could not be started: " + e.Message + "\n";
+            } finally {
+                EditorUtility.ClearProgressBar();
+            }
+        }
+        if (EditorUtility.DisplayDialog("BakeryVulkan", text + "\nIf Bakery itself still says that they do not work, run its \"Detect optimal settings\" again.", "OK")) {
+            UnityEngine.Debug.Log("BakeryVulkan: " + text);
+        }
+    }
+
     void WaitForTest() {
         if (test == null) {
             EditorApplication.update -= WaitForTest;
@@ -239,6 +301,12 @@ public class BakeryVulkanWindow : EditorWindow {
             StartTest();
         }
         EditorGUI.EndDisabledGroup();
+        EditorGUI.BeginDisabledGroup(baking || test != null);
+        if (GUILayout.Button("Test the denoisers")) {
+            TestDenoisers();
+            GUIUtility.ExitGUI();
+        }
+        EditorGUI.EndDisabledGroup();
         if (GUILayout.Button("Open log folder")) {
             string folder = DataFolder();
             if (folder != null) {
@@ -263,8 +331,14 @@ public class BakeryVulkanWindow : EditorWindow {
         }
         if (ours) {
             EditorGUILayout.LabelField("Installed version", installed[0].version);
+        } else if (BakeryVulkanFiles.DriverMissing()) {
+            EditorGUILayout.HelpBox("nvcuda.dll is missing in Bakery's folder, so the denoisers of Bakery 1.98 and newer cannot start. The button below adds it. If it disappears again, an antivirus program may have removed it.", MessageType.Warning);
         } else if (!originals) {
             EditorGUILayout.HelpBox("The files in Bakery's folder do not belong together. Choose one of the two sets above.", MessageType.Warning);
+        }
+        if (!originals && GUILayout.Button("Put BakeryVulkan's files in place again")) {
+            message = BakeryVulkanFiles.Use(true) ?? "";
+            Reload();
         }
         if (missingOriginals.Count > 0) {
             EditorGUILayout.HelpBox("There is no saved copy of these original files: " + string.Join(", ", missingOriginals.ToArray()) + ". You only need them to use an Nvidia card without Vulkan. To save them, import only these files from Bakery's own package. This tool then saves them and offers to switch back.", MessageType.Info);

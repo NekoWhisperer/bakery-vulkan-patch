@@ -14,7 +14,7 @@
 #include <set>
 #include <sstream>
 
-const char* const kVersion = "0.9.0";
+const char* const kVersion = "0.10.0";
 typedef size_t RTsize;
 enum RTresult {
     RT_SUCCESS = 0, RT_ERROR_INVALID_CONTEXT = 0x500, RT_ERROR_INVALID_VALUE = 0x501, RT_ERROR_MEMORY_ALLOCATION_FAILED = 0x502,

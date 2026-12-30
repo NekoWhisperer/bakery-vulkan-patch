@@ -228,6 +228,16 @@ public static class BakeryVulkanFiles {
             RemoveDriver(now);
             return;
         }
+        if (DriverMissing()) {
+            // The tool of version 0.8.0 copies only four files if it is still loaded while this package is imported.
+            string error = Use(true);
+            if (error == null) {
+                UnityEngine.Debug.Log("BakeryVulkan: added the missing file " + kDriver + ", which Bakery's denoisers need.");
+            } else {
+                Report(error);
+            }
+            return;
+        }
         string old = null;
         for (int i = 0; i < now.Length; i++) {
             if (!Same(Path.Combine(PackageFolder, kPackaged[i]), Path.Combine(BakeryFolder, kNames[i]))) {
@@ -254,6 +264,17 @@ public static class BakeryVulkanFiles {
         if (alone) {
             Report(Use(false));
         }
+    }
+
+    // Whether the other files are the ones of this package, and only this one is not there
+    public static bool DriverMissing() {
+        for (int i = 0; i < kNames.Length; i++) {
+            string path = Path.Combine(BakeryFolder, kNames[i]);
+            if (kNames[i] == kDriver ? File.Exists(path) : !Same(path, Path.Combine(PackageFolder, kPackaged[i]))) {
+                return false;
+            }
+        }
+        return true;
     }
 
     static void Report(string error) {

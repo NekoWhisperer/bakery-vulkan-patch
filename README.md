@@ -27,9 +27,9 @@ Requirements: 64-bit Windows, a current graphics driver, and a GPU with hardware
 
 1. Import Bakery first, if it is not in the project yet.
 2. In Unity, choose **Assets > Import Package > Custom Package** and select
-   `BakeryVulkan-AMD-v0.9.0.unitypackage`. Keep every item ticked and click **Import**.
+   `BakeryVulkan-AMD-v0.10.0.unitypackage`. Keep every item ticked and click **Import**.
    When Unity asks whether to use BakeryVulkan, click **Use BakeryVulkan**. If you had an older version, it asks whether
-   to replace it: click **Use version 0.9.0**.
+   to replace it: click **Use version 0.10.0**.
    The original files are saved first, in `Assets/BakeryVulkan/Originals~`. Unity ignores that folder.
    (By hand instead: with Unity closed, copy the folder `Assets` from the zip over the one in your project. Back up the
    four original DLLs first, and leave the `.meta` files as they are. Delete `nvcuda.dll` if you put the originals back.)
@@ -114,6 +114,8 @@ on Vulkan. Only the features that Bakery ties to OptiX 9 are missing: caustics a
 ## If something goes wrong
 
 - Send `%LOCALAPPDATA%\BakeryVulkan\log.txt` and `Assets/Editor/x64/Bakery/.ftracelog.txt`.
+- "denoiserOIDN error: Unknown error (-1073741515)" means that a DLL is missing, most likely `nvcuda.dll` in `Assets/Editor/x64/Bakery`.
+  Click **Put BakeryVulkan's files in place again** in the settings window. If the file disappears again, an antivirus program may have removed it.
 - The first bake compiles shaders for each kind of light, so it starts slower than later ones.
 - The environment variable `BAKERYVK_DEVICE` with a part of a card's name, for example `6700`, overrides the window.
   `BAKERYVK_DENOISER=cpu` and `BAKERYVK_LOG=debug` work too.
@@ -139,12 +141,19 @@ With the log set to "Everything", `log.txt` has one line for each step with its 
 ## Going back to an earlier version
 
 Delete the folder `Assets/BakeryVulkan/Editor`, or this version offers to replace the older one again. Close Unity and
-open it again, then import `BakeryVulkan-AMD-v0.8.0.unitypackage` (or `-v0.7.0`, `-v0.6.0` and so on). With the log set to "Everything", it
-shows which version ran: "BakeryVulkan 0.9.0", "BakeryVulkan 0.8.0" and so on. Versions before 0.6.0
+open it again, then import `BakeryVulkan-AMD-v0.9.0.unitypackage` (or `-v0.8.0`, `-v0.7.0` and so on). With the log set to "Everything", it
+shows which version ran: "BakeryVulkan 0.10.0", "BakeryVulkan 0.9.0" and so on. Versions before 0.6.0
 only have RTX mode, so turn it on before you go back. Set the denoiser back to **OpenImageDenoise** before you go to a
 version before 0.7.0.
 
-In the git repository, the tags `v0.1.0` to `v0.9.0` are these versions.
+In the git repository, the tags `v0.1.0` to `v0.10.0` are these versions.
+
+## What changed in version 0.10.0
+
+- `nvcuda.dll` could be left out if the tool of version 0.8.0 was still loaded while version 0.9.0 was imported. The tool now adds a missing
+  `nvcuda.dll` without a question, and the window says so if it is not there.
+- The window has a button that puts all files in place again. It does not need the saved originals.
+- The window has a button **Test the denoisers**, which says why a denoiser does not work. Bakery's detection only says "no".
 
 ## What changed in version 0.9.0
 
@@ -222,7 +231,7 @@ no AMD card was available. NekoWhisperer confirmed an earlier version on an RX 6
 reports that version 0.3.0 stopped the stutter there, and that version 0.5.0 cut a bake with a 34 million triangle terrain from 24 to 17
 minutes. No result from a real AMD GPU is known yet for Terrain optimization (version 0.6.0), OpenImageDenoise2 (version 0.7.0), the speed test (version 0.8.0) and the preview (version 0.9.0).
 
-- In RTX mode, version 0.9.0 gives byte-identical files to the earlier versions in 23 test passes (33 files), also when the memory that
+- In RTX mode, version 0.10.0 gives byte-identical files to the earlier versions in 23 test passes (33 files), also when the memory that
   Bakery fills starts with garbage. It also passed with every allocation of the DLL guarded against
   overruns and use after free.
 - In non-RTX mode, 22 light and mixing passes match RTX mode. On a test terrain, sun, sky, AO, bounce light and
@@ -248,7 +257,7 @@ minutes. No result from a real AMD GPU is known yet for Terrain optimization (ve
 ## Building it
 
 `tools/build_release.sh` builds the DLLs from source on Ubuntu 24.04 and makes the `.unitypackage` and the `.zip` in `out/`. It
-downloads the libraries that it needs. On GitHub, the workflow `Release` does this when a version tag such as `v0.9.0` is pushed, or
+downloads the libraries that it needs. On GitHub, the workflow `Release` does this when a version tag such as `v0.10.0` is pushed, or
 by hand under **Actions**. It makes a draft release with the DLLs from that build, and its notes link the commit and the build run.
 In a public repository it also signs where the files come from: `gh attestation verify <file> --repo <owner>/<repository>` checks that.
 Test the files, then publish the draft. GitHub adds the source code as a
