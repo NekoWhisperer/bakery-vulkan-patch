@@ -21,7 +21,7 @@ public class BakeryVulkanWindow : EditorWindow {
     const int kTestSeconds = 120;
 
     readonly List<Card> cards = new List<Card>();
-    string gpu = "", gpuName = "", message = "";
+    string gpu = "", gpuName = "", message = "", broken = "";
     bool debugLog, cpuDenoiser;
     BakeryVulkanFiles.State[] installed = new BakeryVulkanFiles.State[0];
     List<string> missingOriginals = new List<string>();
@@ -94,6 +94,8 @@ public class BakeryVulkanWindow : EditorWindow {
     }
 
     void Reload() {
+        List<string> files = BakeryVulkanFiles.Broken(false);
+        broken = files.Count > 0 ? BakeryVulkanFiles.BrokenText(files) : "";
         gpu = "";
         gpuName = "";
         debugLog = false;
@@ -223,6 +225,18 @@ public class BakeryVulkanWindow : EditorWindow {
     }
 
     void TestDenoisers() {
+        List<string> files;
+        EditorUtility.DisplayProgressBar("BakeryVulkan", "Checking the files", 0.2f);
+        try {
+            files = BakeryVulkanFiles.Broken(true);
+        } finally {
+            EditorUtility.ClearProgressBar();
+        }
+        if (files.Count > 0) {
+            EditorUtility.DisplayDialog("BakeryVulkan", BakeryVulkanFiles.BrokenText(files), "OK");
+            Reload();
+            return;
+        }
         string text = "";
         foreach (string name in new string[] {"OpenImageDenoise", "OpenImageDenoise2"}) {
             EditorUtility.DisplayProgressBar("BakeryVulkan", "Testing " + name, 0.5f);
@@ -285,6 +299,9 @@ public class BakeryVulkanWindow : EditorWindow {
         string outdated = BakeryVulkanFiles.Outdated();
         if (outdated != null) {
             EditorGUILayout.HelpBox(outdated, MessageType.Warning);
+        }
+        if (broken != "") {
+            EditorGUILayout.HelpBox(broken, MessageType.Error);
         }
         if (baking) {
             EditorGUILayout.HelpBox("Locked while Bakery is baking.", MessageType.Info);

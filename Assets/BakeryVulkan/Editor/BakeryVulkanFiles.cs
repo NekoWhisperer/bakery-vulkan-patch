@@ -159,15 +159,95 @@ public static class BakeryVulkanFiles {
             UnityEngine.Debug.LogWarning("BakeryVulkan: " + outdated);
             return;
         }
+        if (!Directory.Exists(BakeryFolder)) {
+            return;
+        }
         try {
-            Check();
-            if (PlaceFolders(Look(Path.Combine(BakeryFolder, "OIDN2.dll")).kind == Kind.Ours)) {
-                AssetDatabase.Refresh();
+            TidyFolders();
+            List<string> broken = Choice == "nvidia" ? new List<string>() : Broken(false);
+            Alert(broken);
+            if (broken.Count > 0) {
+                return;
             }
+            Check();
+            TidyFolders();
             RemoveOld();
         } catch (Exception e) {
             UnityEngine.Debug.LogError("BakeryVulkan could not check Bakery's files: " + e.Message);
         }
+    }
+
+    static void TidyFolders() {
+        if (PlaceFolders(Look(Path.Combine(BakeryFolder, "OIDN2.dll")).kind == Kind.Ours)) {
+            AssetDatabase.Refresh();
+        }
+    }
+
+    // ---- missing and damaged files
+    // One message for all files. It comes once after each start of Unity, and again only if other files are affected.
+    static void Alert(List<string> broken) {
+        const string key = "BakeryVulkan.broken";
+        string text = broken.Count > 0 ? BrokenText(broken) : "";
+        if (SessionState.GetString(key, "") == text) {
+            return;
+        }
+        SessionState.SetString(key, text);
+        if (text != "") {
+            UnityEngine.Debug.LogError("BakeryVulkan: " + text);
+            EditorUtility.DisplayDialog("BakeryVulkan", text, "OK");
+        }
+    }
+
+    public static string BrokenText(List<string> broken) {
+        return "These files are missing or damaged:\n" + string.Join("\n", broken.ToArray())
+            + "\n\nImport the BakeryVulkan package again and keep every item ticked. If the files disappear again, an antivirus program may have removed them.";
+    }
+
+    // The files of the package that are missing or damaged. files.txt has the size and the SHA-256 of each one. Reading all
+    // of them takes a moment, so a file is only read again if its size or date has changed, or if everything is asked for.
+    public static List<string> Broken(bool readAll) {
+        List<string> broken = new List<string>();
+        string list = Path.Combine(PackageFolder, "files.txt");
+        if (!File.Exists(list)) {
+            broken.Add(AssetPath(list) + " (missing)");
+            return broken;
+        }
+        string seenFile = Path.Combine(Path.GetDirectoryName(Application.dataPath), "Library/BakeryVulkan-checked.txt");
+        List<string> seen = new List<string>(), before = new List<string>(!readAll && File.Exists(seenFile) ? File.ReadAllLines(seenFile) : new string[0]);
+        foreach (string line in File.ReadAllLines(list)) {
+            // <SHA-256> <size> <path in Files>
+            string[] part = line.Split(new char[] {' '}, 3);
+            if (part.Length != 3 || part[0].Length != 64) {
+                continue;
+            }
+            FileInfo file = new FileInfo(Path.Combine(PackageFolder, part[2]));
+            if (!file.Exists && part[2].StartsWith("oidn-") && Directory.Exists(Path.Combine(BakeryFolder, Path.GetDirectoryName(part[2])))) {
+                file = new FileInfo(Path.Combine(BakeryFolder, part[2]));
+            }
+            if (!file.Exists) {
+                broken.Add(AssetPath(file.FullName) + " (missing)");
+                continue;
+            }
+            string mark = line + " " + file.LastWriteTimeUtc.Ticks;
+            if (file.Length.ToString() == part[1] && (before.Contains(mark) || Checksum(file.FullName) == part[0])) {
+                seen.Add(mark);
+            } else {
+                broken.Add(AssetPath(file.FullName) + " (damaged)");
+            }
+        }
+        try {
+            Directory.CreateDirectory(Path.GetDirectoryName(seenFile));
+            File.WriteAllLines(seenFile, seen.ToArray());
+        } catch (Exception) {
+            // then the files are read again next time
+        }
+        return broken;
+    }
+
+    static string AssetPath(string path) {
+        path = Path.GetFullPath(path).Replace('\\', '/');
+        string project = Path.GetFullPath(Path.GetDirectoryName(Application.dataPath)).Replace('\\', '/') + "/";
+        return path.StartsWith(project) ? path.Substring(project.Length) : path;
     }
 
     // Importing a package adds and replaces files, but never deletes one. So files that only older versions had are
@@ -241,27 +321,34 @@ public static class BakeryVulkanFiles {
             }
             return;
         }
-        if (choice == "nvidia" || !Any(now, Kind.Ours)) {
+        if (choice == "nvidia" || (choice != "vulkan" && !Any(now, Kind.Ours))) {
             RemoveDriver(now);
             return;
         }
-        if (DriverMissing()) {
-            // The tool of version 0.8.0 copies only four files if it is still loaded while this package is imported.
+        string old = null, next = PackageVersion();
+        List<string> repair = new List<string>();
+        for (int i = 0; i < now.Length; i++) {
+            string path = Path.Combine(BakeryFolder, kNames[i]);
+            if (Same(Path.Combine(PackageFolder, kPackaged[i]), path)) {
+                continue;
+            }
+            if (now[i].kind == Kind.Ours && now[i].version != next) {
+                old = now[i].version;
+            } else {
+                repair.Add(kNames[i]);
+            }
+        }
+        if (old == null && repair.Count > 0) {
+            // The package still has them. The tool of version 0.8.0 also leaves one out if it is still loaded during the import.
             string error = Use(true);
             if (error == null) {
-                UnityEngine.Debug.Log("BakeryVulkan: added the missing file " + kDriver + ", which Bakery's denoisers need.");
+                UnityEngine.Debug.Log("BakeryVulkan: put missing or damaged files in Bakery's folder in place again: " + string.Join(", ", repair.ToArray()));
             } else {
                 Report(error);
             }
             return;
         }
-        string old = null;
-        for (int i = 0; i < now.Length; i++) {
-            if (!Same(Path.Combine(PackageFolder, kPackaged[i]), Path.Combine(BakeryFolder, kNames[i]))) {
-                old = now[i].kind == Kind.Ours ? now[i].version : old ?? "unknown";
-            }
-        }
-        string next = PackageVersion(), keep = "keep " + old + ", not " + next;
+        string keep = "keep " + old + ", not " + next;
         if (old == null || choice == keep) {
             return;
         }
@@ -385,6 +472,10 @@ public static class BakeryVulkanFiles {
         }
         if (vulkan && Outdated() != null) {
             return Outdated();
+        }
+        List<string> broken = vulkan ? Broken(false) : new List<string>();
+        if (broken.Count > 0) {
+            return BrokenText(broken);
         }
         List<int> changed = new List<int>();
         string undo = Path.Combine(OriginalsFolder, "undo");

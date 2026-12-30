@@ -41,6 +41,7 @@ for version in ("2.4.1", "2.5.1"):
 UNITY_ONLY = {OWN + p: OWN + p for p in ("Editor/BakeryVulkanFiles.cs", "Editor/BakeryVulkanWindow.cs", "Files/optix.bytes", "Files/oidn2.bytes")}
 SHIPPED = "tools/shipped.txt"
 OLD_FILES = OWN + "Files/old_files.txt"
+CHECK_LIST = OWN + "Files/files.txt"
 # The editor script moves these folders into Bakery's folder. Up to version 0.11.0 the package had them there.
 MOVED = (OWN + "Files/oidn-", BAKERY + "oidn-")
 # for installing by hand, under Bakery's names
@@ -161,6 +162,16 @@ def old_files():
     return (text + "".join("%s %s\n" % entry for entry in sorted(gone, key=lambda e: (e[1], e[0])))).encode()
 
 
+def check_list():
+    """The text of files.txt: what the editor script needs to find missing and damaged files"""
+    text = "BakeryVulkan needs these files. Each line has the SHA-256, the size and the path in this folder.\n"
+    for asset, own in sorted({**FILES, **UNITY_ONLY}.items()):
+        if asset.startswith(OWN + "Files/"):
+            data = content(own)
+            text += "%s %d %s\n" % (hashlib.sha256(data).hexdigest(), len(data), asset[len(OWN + "Files/"):])
+    return text.encode()
+
+
 def record():
     lines = {" ".join(e) for e in shipped()} | {" ".join(e) for e in current()}
     with open(os.path.join(ROOT, SHIPPED), "w", newline="\n") as f:
@@ -168,7 +179,7 @@ def record():
 
 
 def unity_package(path):
-    old = old_files()
+    made = {OLD_FILES: old_files(), CHECK_LIST: check_list()}
     z = zlib.compressobj(9, zlib.DEFLATED, -15)
     crc = size = 0
     with open(path, "wb") as f:
@@ -183,12 +194,12 @@ def unity_package(path):
         def member(name, data):
             put(header(name, len(data), b"0", 0o644) + data + b"\0" * (-len(data) % 512))
 
-        for asset, own in [(OWN[:-1], None)] + sorted({**FILES, **UNITY_ONLY, OLD_FILES: OLD_FILES}.items()):
+        for asset, own in [(OWN[:-1], None)] + sorted({**FILES, **UNITY_ONLY, OLD_FILES: OLD_FILES, CHECK_LIST: CHECK_LIST}.items()):
             guid = guid_of(asset)
             meta = FOLDER_META if own is None else SCRIPT_META if asset.endswith(".cs") else PLUGIN_OFF_META if asset.endswith(".dll") else TEXT_META
             put(header(guid, 0, b"5", 0o755))
             if own:
-                member(guid + "/asset", old if asset == OLD_FILES else content(own))
+                member(guid + "/asset", made.get(asset) or content(own))
             member(guid + "/asset.meta", ("fileFormatVersion: 2\nguid: %s\n%s" % (guid, meta)).encode())
             member(guid + "/pathname", asset.encode() + b"\n00")
         put(b"\0" * 1024)

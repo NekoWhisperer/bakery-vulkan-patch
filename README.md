@@ -189,6 +189,8 @@ show those numbers: version 0.10.0 calls itself 11.0. In the git repository, eac
 - The question about replacing files says so if the package is older than the installed files.
 - **Files in use** also adds and removes the folders `oidn-2.4.1` and `oidn-2.5.1`. With the original files, nothing of BakeryVulkan stays in
   Bakery's folder.
+- If files are missing or damaged, one message lists all of them and asks you to import the package again. If only copies in Bakery's folder
+  are affected, the tool repairs them itself. **Test the denoisers** checks all files too.
 - `log.txt` no longer has the full path of the project in the one line that had it, so it does not show your Windows user name.
 - This file has a list of what does not work.
 - For developers: test builds and beta versions, see "Building it on GitHub".
