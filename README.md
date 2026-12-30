@@ -261,9 +261,63 @@ minutes. No result from a real AMD GPU is known yet for Terrain optimization (ve
 
 ## Building it
 
-`tools/build_release.sh` builds the DLLs from source on Ubuntu 24.04 and makes the `.unitypackage` and the `.zip` in `out/`. It
-downloads the libraries that it needs. On GitHub, the workflow `Release` does this when a version tag such as `v0.10.0` is pushed, or
-by hand under **Actions**. It makes a draft release with the DLLs from that build, and its notes link the commit and the build run.
+You only need this if you want to make the `.unitypackage` and the `.zip` yourself. Bakery, Unity and a graphics card are not needed for it.
+The build runs on Ubuntu 24.04. On Windows, Ubuntu can run inside WSL (Windows Subsystem for Linux). It needs about 3 GB of free space
+and downloads about 450 MB.
+
+**1. Windows only: install Ubuntu.** This needs Windows 11, or Windows 10 version 2004 or newer. Open PowerShell as administrator, run this
+command, and restart the PC if it asks for that:
+
+```
+wsl --install -d Ubuntu-24.04
+```
+
+Then open **Ubuntu 24.04** from the start menu. The first time, it asks you to choose a user name and a password. They are only for Ubuntu.
+Type all commands below into this Ubuntu window. (Microsoft's guide: https://learn.microsoft.com/windows/wsl/install)
+
+**2. Install the tools.** This is needed only once:
+
+```
+sudo apt update
+sudo apt install -y git curl unzip python3 cmake ninja-build g++-mingw-w64-x86-64-posix binutils-mingw-w64-x86-64
+```
+
+**3. Download the source code.** Replace `<address>` with the address of this repository. In WSL, run this in Ubuntu's own home folder as
+shown, not under `/mnt/c`, and don't copy a folder there that Git for Windows made, because it can change the line endings:
+
+```
+cd ~
+git clone <address> bakery-vulkan
+cd bakery-vulkan
+```
+
+This gives you the newest state. For a released version, also run `git checkout` with its tag. `git tag` lists the tags.
+
+**4. Build:**
+
+```
+bash tools/build_release.sh
+```
+
+The first run takes several minutes, because it also downloads and builds the libraries. It checks that they are exactly the expected
+versions. Later runs are faster.
+
+**5. Get the files.** They are in the folder `out`: the `.unitypackage`, the `.zip`, and a text file with their SHA-256 checksums.
+In WSL, `explorer.exe out` opens that folder in Windows. Continue with "Install" at the top.
+
+With the same compiler version, two builds of the same commit give identical files, so you can compare the checksums with those of a release.
+
+If you change the code:
+
+- `warning: this version of ... is not in tools/shipped.txt` is harmless for your own use. That list is for releases: it lets a later
+  version delete files that are no longer needed.
+- For a new version number, change `kVersion` in `source/optix6.cpp`, both `.rc` files in `source`, and `kToolVersion` in
+  `Assets/BakeryVulkan/Editor/BakeryVulkanFiles.cs`. The build stops if the version of the scripts differs from the DLLs.
+
+### Building it on GitHub
+
+The workflow `Release` runs the same script when a version tag is pushed, or by hand under **Actions**. It makes a draft release with the
+DLLs from that build, and its notes link the commit and the build run.
 In a public repository it also signs where the files come from: `gh attestation verify <file> --repo <owner>/<repository>` checks that.
 Test the files, then publish the draft. GitHub adds the source code as a
 zip itself.
