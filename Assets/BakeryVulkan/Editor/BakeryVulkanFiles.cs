@@ -641,7 +641,7 @@ public static class BakeryVulkanFiles {
 class BakeryVulkanImport : AssetPostprocessor {
     static void OnPostprocessAllAssets(string[] imported, string[] deleted, string[] moved, string[] movedFrom) {
         foreach (string path in imported) {
-            if (path.StartsWith("Assets/BakeryVulkan/Files/") || Array.IndexOf(BakeryVulkanFiles.kNames, Path.GetFileName(path)) >= 0) {
+            if (path.StartsWith("Assets/BakeryVulkan/Files/") || path.StartsWith("Assets/Editor/x64/Bakery/oidn-") || Array.IndexOf(BakeryVulkanFiles.kNames, Path.GetFileName(path)) >= 0) {
                 BakeryVulkanFiles.CheckSoon();
                 return;
             }
