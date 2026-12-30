@@ -1,8 +1,13 @@
 # Bakery 1.97 on AMD (Vulkan ray tracing)
 
-This package replaces two files of Bakery: `optix.6.0.0.dll` (RTX mode) and `optix.1.dll` (non-RTX mode), the Nvidia
-libraries that Bakery's lightmappers use to reach the GPU. Both replacements are the same DLL, which does the work
-through Vulkan ray tracing.
+This package replaces four files of Bakery:
+
+- `optix.6.0.0.dll` (RTX mode) and `optix.1.dll` (non-RTX mode), the Nvidia libraries that Bakery's lightmappers use to
+  reach the GPU. Both replacements are the same DLL, which does the work through Vulkan ray tracing.
+- `OIDN2.dll` and `cudart64_91.dll`, which Bakery's OpenImageDenoise2 denoiser uses. Both replacements are the same small
+  DLL. It hands the images to an official Open Image Denoise build, which can use AMD GPUs. Two builds are included in
+  the folders `oidn-2.4.1` and `oidn-2.5.1`, for older and newer AMD drivers.
+
 No Bakery script is changed.
 
 Requirements: 64-bit Windows, a current graphics driver, and a GPU with hardware ray tracing
@@ -12,9 +17,9 @@ Requirements: 64-bit Windows, a current graphics driver, and a GPU with hardware
 
 1. Import Bakery first, if it is not in the project yet.
 2. In Unity, choose **Assets > Import Package > Custom Package** and select
-   `BakeryVulkan-AMD-v0.6.0.unitypackage`. Keep every item ticked and click **Import**.
-   This overwrites Bakery's `optix.6.0.0.dll` and `optix.1.dll`. Your backup is the Bakery package itself.
-   (By hand instead: with Unity closed, copy both DLLs from the zip into
+   `BakeryVulkan-AMD-v0.7.0.unitypackage`. Keep every item ticked and click **Import**.
+   This overwrites the four Bakery files named above. Your backup is the Bakery package itself.
+   (By hand instead: with Unity closed, copy the four DLLs and the two `oidn` folders from the zip into
    `Assets/Editor/x64/Bakery/`, and leave the `.meta` files as they are.)
 3. Run **Bakery > Utilities > Detect optimal settings**
    (it can be under **Tools > Bakery**).
@@ -23,7 +28,7 @@ Requirements: 64-bit Windows, a current graphics driver, and a GPU with hardware
    - Non-RTX ray-tracing: **yes**
    - OptiX 5.1, 6.0 and 7.2 denoisers: no
    - OpenImageDenoise: **yes**
-   - OpenImageDenoise2 (CUDA): no
+   - OpenImageDenoise2 (CUDA): **yes** (it no longer needs CUDA, but Bakery still shows that name)
 5. Click **Set recommended as default**, not OK. OK shows the result without applying it.
    When Bakery asks whether your GPU has RT cores, answer **Yes**.
 6. Bake a small scene first.
@@ -32,12 +37,21 @@ If Bakery says "This scene has RTX disabled", choose **Always enable**.
 
 ## Settings that must stay this way
 
-- **Denoiser: OpenImageDenoise.** It runs on the CPU. The OptiX denoisers and
-  OpenImageDenoise2 (CUDA) need an Nvidia card.
+- **Denoiser: OpenImageDenoise or OpenImageDenoise2**, see below. The OptiX denoisers need an Nvidia card.
 - **RTX mode and Terrain optimization: never both on.** Bakery itself does not support that, and the bake stops with
   "Error 1281". Use RTX mode, unless you want Terrain optimization (see below). Both are per scene, and "Set
   recommended as default" does not change them in a scene that already exists: set **Settings mode** to **Advanced**
   and open **Performance**.
+
+## Denoiser
+
+- **OpenImageDenoise2** is meant to run on the AMD GPU (RX 6000 or newer). The driver must bring AMD's HIP runtime:
+  `C:\Windows\System32\amdhip64_7.dll` or `amdhip64_6.dll`. If the GPU cannot be used or fails, it continues on the CPU.
+  `log.txt` says which one it was: `Denoiser: runs on AMD GPU "..."` or `Denoiser: runs on the CPU "..."`.
+- **OpenImageDenoise** is Bakery's own older version (1.2.0). It always runs on the CPU, and this package does not change it.
+- To make OpenImageDenoise2 use the CPU, set the environment variable `BAKERYVK_DENOISER` to `cpu`.
+- To choose one: the **Denoiser** setting in Bakery's Render Lightmap window. It is stored per scene.
+- On a PC with an Nvidia card, the OptiX 7 denoiser stops working with this package, because it needs the original `cudart64_91.dll`.
 
 ## Terrain optimization
 
@@ -82,11 +96,17 @@ make the bake much slower. The setting applies from the next time you click Rend
 
 ## Going back to an earlier version
 
-Close Unity and open it again, then import `BakeryVulkan-AMD-v0.5.0.unitypackage` (or `-v0.4.0`, `-v0.3.0`, `-v0.2.0`, `-v0.1.0`). It puts the
-earlier DLL back in the same place. The log file shows which version ran: "BakeryVulkan 0.6.0", "BakeryVulkan 0.5.0"
+Close Unity and open it again, then import `BakeryVulkan-AMD-v0.6.0.unitypackage` (or `-v0.5.0`, `-v0.4.0`, `-v0.3.0`, `-v0.2.0`, `-v0.1.0`). It puts the
+earlier DLL back in the same place. The log file shows which version ran: "BakeryVulkan 0.7.0", "BakeryVulkan 0.6.0"
 and so on. Versions before 0.6.0 only have RTX mode, so turn it on before you go back.
+Set the denoiser back to **OpenImageDenoise** first, because versions before 0.7.0 do not support OpenImageDenoise2.
 
-In the git repository, the tags `v0.1.0` to `v0.6.0` are these versions.
+In the git repository, the tags `v0.1.0` to `v0.7.0` are these versions.
+
+## What changed in version 0.7.0
+
+- Bakery's OpenImageDenoise2 denoiser works without an Nvidia card, on an AMD GPU or on the CPU.
+- Lightmapping is unchanged.
 
 ## What changed in version 0.6.0
 
@@ -131,8 +151,8 @@ can replace the DLL itself. The checksums detect damage, not deliberate tamperin
 
 ## Uninstall
 
-Import Bakery's own package again with only `optix.6.0.0.dll` and `optix.1.dll` ticked, then delete
-`Assets/BakeryVulkan`. You can also delete `%LOCALAPPDATA%\BakeryVulkan`.
+Import Bakery's own package again with only `optix.6.0.0.dll`, `optix.1.dll`, `OIDN2.dll` and `cudart64_91.dll` ticked, then delete
+`Assets/BakeryVulkan` and the folders `oidn-2.4.1` and `oidn-2.5.1` in `Assets/Editor/x64/Bakery`. You can also delete `%LOCALAPPDATA%\BakeryVulkan`.
 
 ## What was tested
 
@@ -140,13 +160,15 @@ Bakery's own unmodified lightmapper was run with this library on a software Vulk
 no AMD card was available. An earlier version was confirmed working by its first user on an RX 6700 XT.
 That user
 reports that version 0.3.0 stopped the stutter there, and that version 0.5.0 cut a bake with a 34 million triangle terrain from 24 to 17
-minutes. Version 0.6.0 has not run on a real AMD GPU yet, so the speed of Terrain optimization there is not known.
+minutes. No result from a real AMD GPU is known yet for Terrain optimization (version 0.6.0) and for OpenImageDenoise2 (version 0.7.0).
 
-- In RTX mode, version 0.6.0 gives byte-identical files to the earlier versions in 23 test passes (33 files), also when the memory that
+- In RTX mode, version 0.7.0 gives byte-identical files to the earlier versions in 23 test passes (33 files), also when the memory that
   Bakery fills starts with garbage. It also passed with every allocation of the DLL guarded against
   overruns and use after free.
 - In non-RTX mode, 22 light and mixing passes match RTX mode. On a test terrain, sun, sky, AO, bounce light and
   sample points match a bake of the same terrain as a mesh.
+- OpenImageDenoise2 was run on the CPU only, with both included builds. Color, shadow mask and SH lightmaps come out as with
+  Bakery's OpenImageDenoise. A simulated GPU failure continues on the CPU with the same result.
 - `tests/native` runs the DLL's code under AddressSanitizer, and makes Vulkan calls and allocations fail one at a time.
 - A terrain of 24.5 million triangles bakes with a simulated limit of 2 GB for one block. Version 0.2.0 fails there.
 
@@ -159,10 +181,13 @@ minutes. Version 0.6.0 has not run on a real AMD GPU yet, so the speed of Terrai
 
 ## Third-party licenses
 
-The DLL contains code from these projects. Their license texts are in `licenses` in the repository, and in
+The DLLs contain code from these projects. Their license texts are in `licenses` in the repository, and in
 `Assets/BakeryVulkan` in the Unity package.
 
 - glslang 15.1.0, including the Khronos SPIR-V headers
 - Vulkan-Headers 1.3.296
 - GCC 13.2.0 runtime libraries (libstdc++, libgcc)
 - MinGW-w64 11.0.1 runtime and winpthreads
+
+The folders `oidn-2.4.1` and `oidn-2.5.1` hold unchanged files of the official Windows builds of Open Image Denoise
+(https://github.com/RenderKit/oidn, Apache License 2.0) and oneTBB. `tools/get_oidn.sh` downloads them again.

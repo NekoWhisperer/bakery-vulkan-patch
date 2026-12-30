@@ -13,7 +13,7 @@
 #include <set>
 #include <sstream>
 
-static const char* kVersion = "0.6.0";
+static const char* kVersion = "0.7.0";
 typedef size_t RTsize;
 enum RTresult {
     RT_SUCCESS = 0, RT_ERROR_INVALID_CONTEXT = 0x500, RT_ERROR_INVALID_VALUE = 0x501, RT_ERROR_MEMORY_ALLOCATION_FAILED = 0x502,
@@ -1850,10 +1850,22 @@ API rtBufferGetId(Buffer* b, int* id) {
         return RT_SUCCESS;
     });
 }
+// For Bakery's OpenImageDenoise2 denoiser, which reads and writes through it between launches. Here it is ordinary memory.
 API rtBufferGetDevicePointer(Buffer* b, int, void** p) {
     CLEAR(p);
     NEED(b && p);
-    return failure(b->ctx, "rtBufferGetDevicePointer", "CUDA device pointers do not exist on this GPU", RT_ERROR_NOT_SUPPORTED);
+    return guard("rtBufferGetDevicePointer", b->ctx, [&]() {
+        b->ctx->toHost(b);
+        b->gpuValid = false;
+        b->touch();
+        *p = b->data();
+        return RT_SUCCESS;
+    });
+}
+
+// oidn2.cpp writes its lines to the same log with this
+extern "C" __declspec(dllexport) void bakeryvkLog(const char* text) {
+    logf("%s", text);
 }
 static void erase(Ctx* c, Obj* o) {
     for (auto& p : c->objs) {

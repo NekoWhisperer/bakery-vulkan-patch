@@ -2,3 +2,5 @@
 /source/optix.6.0.0.dll
 *.unitypackage
 *.zip
+/source/OIDN2.dll
+/third_party/
