@@ -185,11 +185,11 @@ public class BakeryVulkanWindow : EditorWindow {
     static string RanOn(string report) {
         switch (report) {
         case "gpu":
-            return "Works (GPU)";
+            return "Works on GPU";
         case "cpu":
-            return "Works (CPU, as set)";
+            return "Works on CPU";
         case "fallback":
-            return "Works (CPU fallback)\nThe graphics card could not be used. The reason is in log.txt.";
+            return "Works on CPU (fallback)\nThe graphics card could not be used. The reason is in log.txt.";
         }
         return "Works";
     }
@@ -222,7 +222,7 @@ public class BakeryVulkanWindow : EditorWindow {
                 switch (p.ExitCode) {
                 case 0:
                     if (exe == "denoiserOIDN.exe") {
-                        return "Works (CPU ONLY)";
+                        return "Works";
                     }
                     return File.Exists(usedOn) ? RanOn(File.ReadAllText(usedOn)) : "Works";
                 case unchecked((int)0xC0000135):
@@ -260,12 +260,15 @@ public class BakeryVulkanWindow : EditorWindow {
             return;
         }
         string text = "";
+        // Bakery's own OIDN2.dll comes without the part for the CPU.
+        bool original = BakeryVulkanFiles.Look(Path.Combine(BakeryVulkanFiles.BakeryFolder, "OIDN2.dll")).kind == BakeryVulkanFiles.Kind.Original;
         foreach (string name in new string[] {"OpenImageDenoise", "OpenImageDenoise2"}) {
+            string title = name + (name == "OpenImageDenoise" ? " (CPU only): " : original ? " (GPU only): " : " (GPU/CPU): ");
             EditorUtility.DisplayProgressBar("BakeryVulkan", "Testing " + name, 0.5f);
             try {
-                text += name + ": " + TestDenoiser(name == "OpenImageDenoise" ? "denoiserOIDN.exe" : "denoiserOIDN2.exe") + "\n";
+                text += title + TestDenoiser(name == "OpenImageDenoise" ? "denoiserOIDN.exe" : "denoiserOIDN2.exe") + "\n";
             } catch (Exception e) {
-                text += name + ": the test could not be started: " + e.Message + "\n";
+                text += title + "the test could not be started: " + e.Message + "\n";
             } finally {
                 EditorUtility.ClearProgressBar();
             }

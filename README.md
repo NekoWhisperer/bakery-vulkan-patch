@@ -111,7 +111,8 @@ is stored per project.
 - **OpenImageDenoise2** is meant to run on the AMD GPU (RX 6000 or newer). The driver must bring AMD's HIP runtime:
   `C:\Windows\System32\amdhip64_7.dll` or `amdhip64_6.dll`. If the GPU cannot be used or fails, it continues on the CPU.
   An error in `log.txt` says so. With **Log verbosity** set to "Everything", it also says `Denoiser: runs on AMD GPU "..."`.
-  **Test the denoisers** shows what it really ran on: `GPU`, `CPU, as set`, or `CPU fallback` if the graphics card could not be used.
+  **Test the denoisers** shows what it really ran on: `Works on GPU`, `Works on CPU`, or `Works on CPU (fallback)` if the
+  graphics card could not be used.
 - **OpenImageDenoise** is Bakery's own older version (1.2.0). It always runs on the CPU, and this package does not change it.
 - To choose one: the **Denoiser** setting in Bakery's Render Lightmap window. It is stored per scene.
 - On a PC with an Nvidia card, the OptiX denoisers need the original files. The OptiX 7 denoiser needs only `cudart64_91.dll` of them.
@@ -189,7 +190,7 @@ show those numbers: version 0.10.0 calls itself 11.0. In the git repository, eac
 
 - The label "OpenImageDenoise2 runs on" in the window is no longer cut off.
 - The settings "Graphics card" and "Log" are now called "Graphics card selection" and "Log verbosity".
-- **Test the denoisers** says what each denoiser really ran on, for example "Works (GPU)" or "Works (CPU fallback)".
+- **Test the denoisers** says what each denoiser can run on and what it really ran on, for example "OpenImageDenoise2 (GPU/CPU): Works on GPU".
 
 ## What changed in version 0.11.1
 
