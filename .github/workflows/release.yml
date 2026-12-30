@@ -1,6 +1,6 @@
 # Builds the .unitypackage and the .zip from source and puts them into a draft release. A draft is only visible to
 # people who can write to the repository. Test the files, then publish it on the Releases page.
-# Runs when a version tag such as v0.8.0 is pushed, or by hand: Actions > Release > Run workflow.
+# Runs when a version tag such as v0.9.0 is pushed, or by hand: Actions > Release > Run workflow.
 name: Release
 on:
   push:
@@ -8,6 +8,10 @@ on:
   workflow_dispatch:
 permissions:
   contents: write
+  # for the attestation: a signed statement that this workflow built the files from this commit
+  id-token: write
+  attestations: write
+  artifact-metadata: write
 jobs:
   release:
     runs-on: ubuntu-24.04
@@ -22,16 +26,35 @@ jobs:
           sudo apt-get install -y g++-mingw-w64-x86-64-posix binutils-mingw-w64-x86-64 cmake ninja-build unzip
       - name: Build
         run: tools/build_release.sh
+      # GitHub offers this for private repositories only with Enterprise Cloud. Anyone can check a downloaded file with
+      # gh attestation verify <file> --repo <owner>/<repository>
+      - name: Attest where the files come from
+        if: ${{ !github.event.repository.private }}
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: |
+            out/*.unitypackage
+            out/*.zip
       - name: Make the draft release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+          PRIVATE: ${{ github.event.repository.private }}
         run: |
           tag=v$(cat out/version.txt)
           if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "$tag" ]; then
               echo "::error::The tag is $GITHUB_REF_NAME, but the source code says $tag"
               exit 1
           fi
+          url=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY
+          {
+              echo "Import the .unitypackage in Unity, or copy the files from the .zip by hand. See README.md."
+              echo
+              echo "Built from commit [${GITHUB_SHA:0:7}]($url/commit/$GITHUB_SHA) by [this workflow run]($url/actions/runs/$GITHUB_RUN_ID)."
+              if [ "$PRIVATE" != true ]; then
+                  echo "To check a downloaded file: \`gh attestation verify <file> --repo $GITHUB_REPOSITORY\`"
+              fi
+          } > notes.md
           files=(out/*.unitypackage out/*.zip out/SHA256SUMS-*.txt)
           if draft=$(gh release view "$tag" --json isDraft --jq .isDraft 2>/dev/null); then
               if [ "$draft" != true ]; then
@@ -39,7 +62,8 @@ jobs:
                   exit 1
               fi
               gh release upload "$tag" "${files[@]}" --clobber
+              gh release edit "$tag" --target "$GITHUB_SHA" --notes-file notes.md
           else
               gh release create "$tag" "${files[@]}" --draft --target "$GITHUB_SHA" --title "BakeryVulkan $tag" \
-                  --notes "Import the .unitypackage in Unity, or copy the files from the .zip by hand. See README.md."
+                  --notes-file notes.md
           fi
