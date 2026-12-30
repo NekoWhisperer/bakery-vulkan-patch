@@ -124,7 +124,8 @@ bool load() {
     HMODULE m = LoadLibraryExW(path.c_str(), nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (!m) {
         failure = "cannot load OpenImageDenoise.dll, error " + std::to_string(GetLastError());
-        note(true, "Denoiser: %s (%ls)", failure.c_str(), path.c_str());
+        // not the full path, because that can contain the user's name
+        note(true, "Denoiser: %s (Assets/Editor/x64/Bakery/%ls/OpenImageDenoise.dll)", failure.c_str(), folder);
         return false;
     }
     ok = true;

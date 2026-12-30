@@ -23,6 +23,36 @@ A window in the Bakery menu switches between these files and the original ones. 
 Requirements: 64-bit Windows, a current graphics driver, and a GPU with hardware ray tracing
 (AMD RX 6000 or newer, Intel Arc, Nvidia RTX). It is meant for the RX 6700 XT first.
 
+## What does not work
+
+On AMD and Intel cards:
+
+- **Caustics** and **Trace instances** need OptiX 9, which comes only with Nvidia's driver.
+- **OptiX 9 ray tracing:** "Detect optimal settings" says **no**. Bakery uses its OptiX 6 lightmapper instead, which runs through Vulkan.
+- **The OptiX denoisers.** Use OpenImageDenoise or OpenImageDenoise2.
+
+Not at all:
+
+- Cards without ray tracing hardware, such as the RX 5000 series.
+- Anything other than 64-bit Windows.
+
+On a PC with an Nvidia card, while these files are in use:
+
+- The OptiX denoisers need the original files.
+- OpenImageDenoise2 runs on the CPU with Bakery 1.98 or newer.
+
+Limits of Bakery itself:
+
+- Terrain optimization ignores painted terrain holes, and a terrain cannot be part of a Bakery lightmap group.
+- RTX mode and Terrain optimization cannot both be on.
+
+Not tested yet, so it may or may not work:
+
+- Intel Arc and Nvidia RTX cards.
+- Subsurface scattering, baked LODs and network baking.
+- Directional, RNM, SH and L2 lightmaps bake without errors, but most of their values were not checked.
+- On a real AMD card: Terrain optimization, OpenImageDenoise2 running on the card, the speed test of the cards, and Bakery Real-Time Preview.
+
 ## Install
 
 1. Import Bakery first, if it is not in the project yet.
@@ -152,6 +182,13 @@ version before 0.7.0.
 
 The versions 0.1.0 to 0.10.0 were test versions with the simple numbers 2 to 11. Their packages, their logs and the settings window still
 show those numbers: version 0.10.0 calls itself 11.0. In the git repository, each version has a tag such as `v0.10.0`.
+
+## What changed in version 1.0.0
+
+- The question about replacing files says so if the package is older than the installed files.
+- `log.txt` no longer has the full path of the project in the one line that had it, so it does not show your Windows user name.
+- This file has a list of what does not work.
+- For developers: test builds and beta versions, see "Building it on GitHub".
 
 ## What changed in version 0.11.0
 
@@ -317,14 +354,23 @@ With the same compiler version, two builds of the same commit give identical fil
 
 If you change the code:
 
-- `warning: this version of ... is not in tools/shipped.txt` is harmless for your own use. That list is for releases: it lets a later
-  version delete files that are no longer needed.
 - The version number is only in the file `VERSION`. The build puts it into the DLLs, the scripts for Unity and the file names.
+- Your build is called `1.0.0-dev-` and the start of the commit's ID, and also `-changed` if you have changes that are not committed.
+  Only a commit with a version tag is built under the plain number. `python3 tools/build_release.py --version 1.0.0` sets the name by hand.
 
 ### Building it on GitHub
 
-The workflow `Release` runs the same script when a version tag is pushed, or by hand under **Actions**. It makes a draft release with the
-DLLs from that build, and its notes link the commit and the build run.
+What starts the build decides which kind it is:
+
+| | Test build | Beta version | Release |
+|---|---|---|---|
+| Started by | a push to `main`, a pull request, or by hand under **Actions** | a tag such as `v1.1.0-beta.1` | a tag such as `v1.1.0` |
+| Version | `1.1.0-dev-ce818b1` | `1.1.0-beta.1` | `1.1.0` |
+| Where the files are | on the page of the run under **Actions**, for 5 days | Releases, marked as pre-release | Releases |
+
+The file `VERSION` has the version that is being worked on, here `1.1.0`. A tag with other numbers stops the build.
+
+For the last two, the workflow `Release` makes a draft release, and its notes link the commit and the build run.
 In a public repository it also signs where the files come from: `gh attestation verify <file> --repo <owner>/<repository>` checks that.
 Test the files, then publish the draft. GitHub adds the source code as a
 zip itself.

@@ -1,11 +1,11 @@
 # Builds the .unitypackage and the .zip from source and puts them into a draft release. A draft is only visible to
 # people who can write to the repository. Test the files, then publish it on the Releases page.
-# Runs when a version tag such as v0.9.0 is pushed, or by hand: Actions > Release > Run workflow.
+# Runs only when a version tag is pushed: v1.1.0 makes a release, v1.1.0-beta.1 a pre-release. The numbers must be the ones
+# in the file VERSION. Every other push gets a test build, see test-build.yml.
 name: Release
 on:
   push:
     tags: ["v[0-9]*"]
-  workflow_dispatch:
 permissions:
   contents: write
   # for the attestation: a signed statement that this workflow built the files from this commit
@@ -42,12 +42,18 @@ jobs:
           PRIVATE: ${{ github.event.repository.private }}
         run: |
           tag=v$(cat out/version.txt)
-          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "$tag" ]; then
-              echo "::error::The tag is $GITHUB_REF_NAME, but the source code says $tag"
+          if [ "$GITHUB_REF_NAME" != "$tag" ]; then
+              echo "::error::The tag is $GITHUB_REF_NAME, but the build is $tag"
               exit 1
           fi
+          # a hyphen means that the version is not final
+          case $tag in *-*) prerelease=true ;; *) prerelease=false ;; esac
           url=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY
           {
+              if [ $prerelease = true ]; then
+                  echo "**This is a test version before the final release.**"
+                  echo
+              fi
               echo "Import the .unitypackage in Unity, or copy the files from the .zip by hand. See README.md."
               echo
               echo "Built from commit [${GITHUB_SHA:0:7}]($url/commit/$GITHUB_SHA) by [this workflow run]($url/actions/runs/$GITHUB_RUN_ID)."
@@ -62,8 +68,8 @@ jobs:
                   exit 1
               fi
               gh release upload "$tag" "${files[@]}" --clobber
-              gh release edit "$tag" --target "$GITHUB_SHA" --notes-file notes.md
+              gh release edit "$tag" --target "$GITHUB_SHA" --prerelease=$prerelease --notes-file notes.md
           else
               gh release create "$tag" "${files[@]}" --draft --target "$GITHUB_SHA" --title "BakeryVulkan $tag" \
-                  --notes-file notes.md
+                  --prerelease=$prerelease --notes-file notes.md
           fi

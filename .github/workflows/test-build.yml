@@ -1,0 +1,36 @@
+# Checks that a change still builds, and offers the package for testing: Actions > Test build > the run > Artifacts.
+# It is named after the commit, such as 1.1.0-dev-ce818b1, is deleted after 5 days, and never becomes a release.
+name: Test build
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: test-build-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # for a pull request its own last commit, so that the name of the package has that one
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - name: Install the compiler
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y g++-mingw-w64-x86-64-posix binutils-mingw-w64-x86-64 cmake ninja-build unzip
+      - name: Build
+        run: tools/build_release.sh
+      # Only this file, because a private repository has little free space for them.
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          path: out/*.unitypackage
+          archive: false
+          if-no-files-found: error
+          retention-days: 5

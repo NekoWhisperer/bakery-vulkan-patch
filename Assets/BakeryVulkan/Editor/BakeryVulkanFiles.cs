@@ -16,7 +16,7 @@ public static class BakeryVulkanFiles {
         public string version;
     }
 
-    // The version of these scripts. tools/make_package.py puts the text of the file VERSION here.
+    // The version of these scripts. tools/make_package.py puts it here.
     const string kToolVersion = "@VERSION@";
 
     public static readonly string[] kNames = {"optix.6.0.0.dll", "optix.1.dll", "OIDN2.dll", "cudart64_91.dll", kDriver};
@@ -259,11 +259,62 @@ public static class BakeryVulkanFiles {
         if (old == null || choice == keep) {
             return;
         }
-        if (EditorUtility.DisplayDialog("BakeryVulkan", "Bakery's folder has files of BakeryVulkan version " + old + ". This package brings version " + next + ".\n\nReplace them?", "Use version " + next, "Keep version " + old)) {
+        if (EditorUtility.DisplayDialog("BakeryVulkan", "Bakery's folder has files of BakeryVulkan version " + old + ". This package brings version " + next + (Compare(next, old) < 0 ? ", which is older." : ".") + "\n\nReplace them?", "Use version " + next, "Keep version " + old)) {
             Report(Use(true));
         } else {
             Choice = keep;
         }
+    }
+
+    // Less than 0 if a is older than b, 0 if they are the same, more than 0 if a is newer. Null if nobody can tell.
+    // The order is 1.0.0, 1.1.0-beta.1, 1.1.0-beta.2, 1.1.0 (see https://semver.org).
+    public static int? Compare(string a, string b) {
+        int[] x = Numbers(a), y = Numbers(b);
+        if (x == null || y == null) {
+            return null;
+        }
+        for (int i = 0; i < 3; i++) {
+            if (x[i] != y[i]) {
+                return x[i].CompareTo(y[i]);
+            }
+        }
+        string p = AfterHyphen(a), q = AfterHyphen(b);
+        if (p == q) {
+            return 0;
+        }
+        if (p.StartsWith("dev") || q.StartsWith("dev")) {
+            return null;        // the commit in the name of a test build does not say when it was made
+        }
+        if (p == "" || q == "") {
+            return p == "" ? 1 : -1;
+        }
+        string[] s = p.Split('.'), t = q.Split('.');
+        for (int i = 0; i < s.Length && i < t.Length; i++) {
+            int m, n;
+            bool first = int.TryParse(s[i], out m), second = int.TryParse(t[i], out n);
+            int c = first && second ? m.CompareTo(n) : first != second ? (first ? -1 : 1) : string.CompareOrdinal(s[i], t[i]);
+            if (c != 0) {
+                return c;
+            }
+        }
+        return s.Length.CompareTo(t.Length);
+    }
+
+    static string AfterHyphen(string version) {
+        int at = version.IndexOf('-');
+        return at < 0 ? "" : version.Substring(at + 1);
+    }
+
+    static int[] Numbers(string version) {
+        string[] parts = version.Split('-')[0].Split('.');
+        int[] n = new int[3];
+        for (int i = 0; i < parts.Length; i++) {
+            if (i > 2 || !int.TryParse(parts[i], out n[i])) {
+                return null;
+            }
+        }
+        // The packages of versions 0.1.0 to 0.10.0 call themselves 2.0 to 11.0.
+        return parts.Length == 2 ? new int[] {0, n[0] - 1, 0} : parts.Length == 3 ? n : null;
     }
 
     // Bakery's own package can bring back the four original files, but it leaves our fifth one there.

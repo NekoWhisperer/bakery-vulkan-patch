@@ -1,7 +1,9 @@
 """Builds the DLLs from source and makes the release files in out/.
 
-usage: build_release.py
+usage: build_release.py [--version <name>]
        build_release.py --version-only        only writes source/version.h
+The file VERSION has the version that is being worked on, such as 1.1.0. Only a commit with the tag v1.1.0 or v1.1.0-beta.1
+is built under that name. Every other build is a test build: 1.1.0-dev-<commit>. --version sets the name by hand.
 Runs on Ubuntu 24.04 (packages: see README.md) and on Windows 10/11, and downloads what it needs into third_party/.
 On Windows it needs only Git and Python. The compiler is downloaded too: the same version as in Ubuntu 24.04.
 """
@@ -30,16 +32,39 @@ def read(path):
         return f.read()
 
 
+def ask_git(*arguments):
+    try:
+        return subprocess.run(["git", *arguments], check=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True).stdout.strip()
+    except (OSError, subprocess.CalledProcessError):
+        return ""
+
+
+def version_name(base):
+    if "--version" in sys.argv[1:-1]:
+        return sys.argv[sys.argv.index("--version") + 1]
+    if os.environ.get("GITHUB_REF_TYPE") == "tag":
+        return os.environ["GITHUB_REF_NAME"][1:]
+    # A folder without its own .git can still be inside another repository.
+    commit = ask_git("rev-parse", "HEAD") if os.path.exists(".git") else ""
+    changed = ask_git("status", "--porcelain")
+    tags = [tag[1:] for tag in ask_git("tag", "--points-at", "HEAD").split() if tag[1:].split("-")[0] == base] if commit else []
+    if tags and not changed:
+        return base if base in tags else sorted(tags)[-1]
+    return base + "-dev" + ("-" + commit[:7] if commit else "") + ("-changed" if commit and changed else "")
+
+
 def write_version():
-    """Reads the file VERSION, the only place with the version number, and writes source/version.h for the DLLs."""
-    version = read("VERSION").strip()
-    match = re.fullmatch(r"(\d+)(?:\.(\d+)\.(\d+)(?:-[0-9A-Za-z.-]+)?)?", version)
-    if not match:
-        sys.exit("The file VERSION must have a version such as 1.2.3 or 1.2.3-beta.1, not \"%s\"" % version)
+    """Writes source/version.h, which gives the version to the DLLs and to make_package.py."""
+    base = read("VERSION").strip()
+    if not re.fullmatch(r"\d+\.\d+\.\d+", base):
+        sys.exit("The file VERSION must have three numbers such as 1.2.3, not \"%s\"" % base)
+    version = version_name(base)
+    if not re.fullmatch(re.escape(base) + r"(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?", version):
+        sys.exit("This build would be version \"%s\", but the file VERSION says %s" % (version, base))
     # Windows has a second field, only for numbers.
-    numbers = ",".join(n or "0" for n in match.groups()) + ",0"
+    numbers = base.replace(".", ",") + ",0"
     with open("source/version.h", "w", newline="\n") as f:
-        f.write("// made by tools/build_release.py from the file VERSION\n#define BAKERYVK_VERSION \"%s\"\n#define BAKERYVK_NUMBERS %s\n" % (version, numbers))
+        f.write("// made by tools/build_release.py\n#define BAKERYVK_VERSION \"%s\"\n#define BAKERYVK_NUMBERS %s\n" % (version, numbers))
     return version
 
 
@@ -129,6 +154,7 @@ def build_dlls(prefix, suffix):
 def main():
     os.chdir(ROOT)
     version = write_version()
+    print("Version", version, flush=True)
     if sys.argv[1:] == ["--version-only"]:
         return
     os.makedirs("third_party", exist_ok=True)

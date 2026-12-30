@@ -1,13 +1,15 @@
 """Builds the .unitypackage, and a zip with the same files for installing by hand.
 
 usage: make_package.py <output .unitypackage> <output .zip>
-       make_package.py --record        before a release: adds this version's files to tools/shipped.txt
+       make_package.py --record        before a release, after build_release.py --version <x.y.z>: adds this version's
+                                       files to tools/shipped.txt
 Needs the DLLs in Assets/BakeryVulkan/Files and third_party (see build_release.py). Needs no file of Bakery.
 Every asset ID (GUID) is fixed: either listed here, or made from the path. tools/shipped.txt has every file of every
 release. Files in it that this version no longer has go into old_files.txt, and the editor script deletes them after an update.
 """
 import hashlib
 import os
+import re
 import struct
 import sys
 import zipfile
@@ -110,13 +112,17 @@ def read(path):
         return f.read()
 
 
+def version():
+    return re.search(r'BAKERYVK_VERSION "(.*)"', read("source/version.h").decode()).group(1)
+
+
 def content(path):
-    """What goes into the package. The scripts get the version from the file VERSION."""
+    """What goes into the package. The scripts get the version that build_release.py gave to the DLLs."""
     data = read(path)
     if path.endswith("/BakeryVulkanFiles.cs"):
         if data.count(b'"@VERSION@"') != 1:
             sys.exit(path + " has no place for the version")
-        data = data.replace(b"@VERSION@", read("VERSION").strip())
+        data = data.replace(b"@VERSION@", version().encode())
     return data
 
 
@@ -140,7 +146,7 @@ def old_files():
     for entry in now:
         if entry[2] not in paths:
             sys.exit("%s is not in %s. Run make_package.py --record." % (entry[2], SHIPPED))
-        if entry not in known:
+        if entry not in known and "-" not in version():
             print("warning: this version of %s is not in %s, so a later update could not delete it" % (entry[2], SHIPPED), file=sys.stderr)
     guids = {asset: guid for _, guid, asset in now}
     for _, guid, asset in known:
