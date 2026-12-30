@@ -1,4 +1,5 @@
-// Lets Bakery's OpenImageDenoise2 denoiser run without CUDA. The same DLL replaces OIDN2.dll and cudart64_91.dll:
+// Lets Bakery's OpenImageDenoise and OpenImageDenoise2 denoisers run without CUDA. The same DLL replaces OIDN2.dll and
+// cudart64_91.dll, and nvcuda.dll of Nvidia's driver, which the denoisers of Bakery 1.98 and newer need to start:
 // Bakery's "CUDA memory" is ordinary memory here, and images are copied to and from the GPU around each run.
 // The work itself is done by an official Open Image Denoise build in a folder next to this DLL.
 #include <windows.h>
@@ -61,10 +62,21 @@ bool onCpu;
 std::string failure;
 const char* runtime = "not found";     // the file of AMD's driver
 
-// The log, the settings and the choice of the card belong to optix.6.0.0.dll of BakeryVulkan, which is always loaded
-// in Bakery's denoiser.
+std::wstring ownFolder() {
+    std::wstring path(32768, 0);
+    path.resize(GetModuleFileNameW(self, &path[0], (DWORD)path.size()));
+    return path.substr(0, path.find_last_of(L'\\') + 1);
+}
+
+// The log, the settings and the choice of the card belong to optix.6.0.0.dll of BakeryVulkan. Bakery's denoiser loads it
+// up to version 1.97 only.
 FARPROC shared(const char* name) {
-    HMODULE m = GetModuleHandleW(L"optix.6.0.0.dll");
+    static HMODULE m = GetModuleHandleW(L"optix.6.0.0.dll");
+    static bool tried;
+    if (!m && !tried) {
+        tried = true;
+        m = LoadLibraryExW((ownFolder() + L"optix.6.0.0.dll").c_str(), nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
+    }
     return m ? GetProcAddress(m, name) : nullptr;
 }
 
@@ -97,9 +109,15 @@ bool load() {
     bool hip6 = !hip7 && LoadLibraryExW(L"amdhip64_6.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     runtime = hip7 ? "amdhip64_7.dll" : hip6 ? "amdhip64_6.dll" : runtime;
     const wchar_t* folder = hip6 ? L"oidn-2.4.1" : L"oidn-2.5.1";
-    std::wstring path(32768, 0);
-    path.resize(GetModuleFileNameW(self, &path[0], (DWORD)path.size()));
-    path = path.substr(0, path.find_last_of(L'\\') + 1) + folder + L"\\";
+    std::wstring path = ownFolder() + folder + L"\\";
+    // With our nvcuda.dll in the process, its CUDA part would get ours instead of the one from Nvidia's driver.
+    if (GetModuleHandleW(L"nvcuda.dll") && GetProcAddress(GetModuleHandleW(L"nvcuda.dll"), "bakeryvkMarker")) {
+        HMODULE crt = GetModuleHandleW(L"ucrtbase.dll");
+        auto put = crt ? (int (*)(const char*, const char*))(void*)GetProcAddress(crt, "_putenv_s") : nullptr;
+        if (put) {
+            put("OIDN_DEVICE_CUDA", "0");
+        }
+    }
     // Open Image Denoise's CPU part finds this one only if it is loaded already: Windows looks for it next to the .exe.
     LoadLibraryExW((path + L"tbb12.dll").c_str(), nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
     path += L"OpenImageDenoise.dll";
@@ -395,10 +413,26 @@ API void oidnExecuteFilter(Filter* f) {
     }
 }
 
-// ---- the part of the CUDA runtime that Bakery's denoiser uses
+// ---- the part of the CUDA runtime that Bakery uses
+enum { ErrorMemory = 2, ErrorNoDevice = 100, ErrorUnsupported = 801 };
+
+// The denoisers get one device, which is ordinary memory. Bakery's OptiX 9 lightmapper gets none: it needs Nvidia's
+// driver, and says in its own words that it found no card. Bakery then uses the one for OptiX 6, which runs on Vulkan.
+static bool isDenoiser() {
+    static const bool yes = [] {
+        wchar_t path[32768];
+        DWORD n = GetModuleFileNameW(nullptr, path, 32768);
+        std::wstring name(path, n < 32768 ? n : 0);
+        name = name.substr(name.find_last_of(L'\\') + 1);
+        return !_wcsnicmp(name.c_str(), L"denoiser", 8);
+    }();
+    return yes;
+}
+
 API int cudaMalloc(void** p, size_t n) {
-    *p = malloc(n);
-    return *p ? 0 : 2;
+    // Bakery starts its programs for blocks of 16x16 pixels, so they can go past the end by up to 15 rows.
+    *p = malloc(n + 15 * 8192 * 16);
+    return *p ? 0 : ErrorMemory;
 }
 
 API int cudaFree(void* p) {
@@ -412,5 +446,212 @@ API int cudaMemcpy(void* d, const void* s, size_t n, int) {
 }
 
 API const char* cudaGetErrorString(int e) {
-    return e ? "out of memory" : "no error";
+    return e == ErrorMemory ? "out of memory" : e == ErrorNoDevice ? "BakeryVulkan replaces CUDA, no Nvidia card is used" : e ? "not supported by BakeryVulkan" : "no error";
+}
+
+API int cudaGetDeviceCount(int* n) {
+    *n = isDenoiser();
+    return *n ? 0 : ErrorNoDevice;
+}
+
+API int cudaSetDevice(int) {
+    return isDenoiser() ? 0 : ErrorNoDevice;
+}
+
+// The structure of CUDA 9.1 has 632 bytes and starts with the name and the size of the memory. The rest stays 0.
+API int cudaGetDeviceProperties(void* p, int) {
+    memset(p, 0, 632);
+    strcpy((char*)p, "BakeryVulkan");
+    const uint64_t memory = 1ull << 32;
+    memcpy((char*)p + 256, &memory, 8);
+    return isDenoiser() ? 0 : ErrorNoDevice;
+}
+
+// Only the OptiX 9 lightmapper has these, and it stops before it calls them. But Windows does not start it without them.
+#define MISSING(name) API int name() { return ErrorUnsupported; }
+MISSING(cudaDriverGetVersion)
+MISSING(cudaMallocArray)
+MISSING(cudaMalloc3DArray)
+MISSING(cudaFreeArray)
+MISSING(cudaMemcpy2D)
+MISSING(cudaMemcpy2DToArray)
+MISSING(cudaMemcpy3D)
+MISSING(cudaCreateTextureObject)
+MISSING(cudaDestroyTextureObject)
+
+struct ChannelDesc {
+    int x, y, z, w, kind;
+};
+API ChannelDesc cudaCreateChannelDesc(int x, int y, int z, int w, int kind) {
+    return {x, y, z, w, kind};
+}
+
+// ---- the part of nvcuda.dll that Bakery 1.98 and newer use. The denoisers run four small programs, which only convert
+// between half floats, floats and bytes. They are done here on the CPU.
+namespace {
+struct Map {
+    uint32_t width, unused;
+    char* data;
+};
+// the variable "params" of the programs
+struct Params {
+    Map halfIn, halfOut, bytesOut, floats, denoised;
+    int bytes;      // SH programs: the image is a direction map with bytes
+} params;
+static_assert(sizeof(Params) == 88, "layout");
+
+float fromHalf(uint16_t h) {
+    uint32_t sign = (uint32_t)(h & 0x8000) << 16, e = h >> 10 & 31, m = h & 1023, bits;
+    if (e == 0) {
+        float f = m / 16777216.0f;
+        return sign ? -f : f;
+    }
+    bits = sign | (e == 31 ? 255u << 23 : (e + 112) << 23) | m << 13;
+    float f;
+    memcpy(&f, &bits, 4);
+    return f;
+}
+
+// rounds to the nearest half float, and to the even one of two equally near
+uint16_t toHalf(float f) {
+    uint32_t b;
+    memcpy(&b, &f, 4);
+    uint32_t sign = b >> 16 & 0x8000, a = b & 0x7fffffff;
+    if (a >= 0x7f800000) {
+        return (uint16_t)(sign | 0x7c00 | (a > 0x7f800000 ? 0x200 : 0));
+    }
+    if (a >= 0x477ff000) {
+        return (uint16_t)(sign | 0x7c00);
+    }
+    uint32_t m, shift;
+    if (a >= 0x38800000) {
+        m = a - 0x38000000;
+        shift = 13;
+    } else {
+        if (a < 0x33000000) {
+            return (uint16_t)sign;
+        }
+        m = (a & 0x7fffff) | 0x800000;
+        shift = 126 - (a >> 23);
+    }
+    uint32_t half = 1u << (shift - 1), rest = m & ((1u << shift) - 1), r = m >> shift;
+    r += rest > half || (rest == half && (r & 1));
+    return (uint16_t)(sign | r);
+}
+
+uint8_t toByte(float f) {
+    return f > 0 ? (uint8_t)((f < 1 ? f : 1.0f) * 255.0f) : 0;
+}
+
+template <class T> T* row(const Map& m, uint32_t y, int channels) {
+    return (T*)m.data + (size_t)m.width * y * channels;
+}
+
+enum Program { Prepare = 1, PrepareSH, Finish, FinishSH };
+
+void convert(int program, uint32_t w, uint32_t h) {
+    const Params p = params;
+    bool bytes = p.bytes > 0;
+    if (program == PrepareSH && bytes) {
+        return;     // the floats are ready
+    }
+    for (uint32_t y = 0; y < h; y++) {
+        if (program == Prepare || program == PrepareSH) {
+            const uint16_t* in = row<uint16_t>(p.halfIn, y, 4);
+            float* out = row<float>(p.floats, y, 3);
+            for (uint32_t x = 0; x < w; x++, in += 4, out += 3) {
+                for (int c = 0; c < 3; c++) {
+                    out[c] = fromHalf(in[c]);
+                }
+            }
+            continue;
+        }
+        const float* in = row<float>(p.denoised, y, 3);
+        if (program == FinishSH && bytes) {
+            uint8_t* out = row<uint8_t>(p.bytesOut, y, 4);
+            for (uint32_t x = 0; x < w; x++, in += 3, out += 4) {
+                for (int c = 0; c < 3; c++) {
+                    out[c] = toByte(in[c]);
+                }
+                out[3] = 255;
+            }
+            continue;
+        }
+        uint16_t* out = row<uint16_t>(p.halfOut, y, 4);
+        for (uint32_t x = 0; x < w; x++, in += 3, out += 4) {
+            for (int c = 0; c < 3; c++) {
+                out[c] = toHalf(in[c]);
+            }
+            out[3] = 0x3c00;
+        }
+    }
+}
+
+// Knows the programs by a checksum of their text without white space and comments.
+int findProgram(const char* text) {
+    uint64_t h = 14695981039346656037ull;
+    for (const char* c = text; *c; c++) {
+        if (c[0] == '/' && c[1] == '/') {
+            while (c[1] && c[1] != '\n') {
+                c++;
+            }
+        } else if (!strchr(" \t\r\n", *c)) {
+            h = (h ^ (uint8_t)*c) * 1099511628211ull;
+        }
+    }
+    switch (h) {
+    case 0x1785a1e7f02416a3ull: return Prepare;
+    case 0x530c2878f4efb8cfull: return PrepareSH;
+    case 0xd22c3e4760687d15ull: return Finish;
+    case 0x7c45b359f5787d20ull: return FinishSH;
+    }
+    note(true, "Denoiser: this version of Bakery has a denoiser program that BakeryVulkan does not know (%016llx)", (unsigned long long)h);
+    return 0;
+}
+}
+
+API int cuModuleLoadDataEx(void** module, const void* image, unsigned, void*, void*) {
+    int program = image ? findProgram((const char*)image) : 0;
+    *module = (void*)(intptr_t)program;
+    return program ? 0 : ErrorUnsupported;
+}
+
+API int cuModuleGetFunction(void** function, void* module, const char*) {
+    *function = module;
+    return 0;
+}
+
+API int cuModuleGetGlobal_v2(void** p, size_t* size, void*, const char* name) {
+    if (!name || strcmp(name, "params")) {
+        return ErrorUnsupported;
+    }
+    if (p) {
+        *p = &params;
+    }
+    if (size) {
+        *size = sizeof(params);
+    }
+    return 0;
+}
+
+API int cuMemcpyHtoD_v2(void* d, const void* s, size_t n) {
+    memcpy(d, s, n);
+    return 0;
+}
+
+API int cuLaunchKernel(void* function, unsigned gx, unsigned gy, unsigned, unsigned bx, unsigned by, unsigned, unsigned, void*, void**, void**) {
+    convert((int)(intptr_t)function, gx * bx, gy * by);
+    return 0;
+}
+
+API void bakeryvkMarker() {
+}
+
+API int cuCtxSynchronize() {
+    return 0;
+}
+
+API int cuGetErrorString(int e, const char** text) {
+    *text = cudaGetErrorString(e);
+    return 0;
 }

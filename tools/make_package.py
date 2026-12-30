@@ -1,8 +1,10 @@
 """Builds the .unitypackage, and a zip with the same files for installing by hand.
 
 usage: make_package.py <output .unitypackage> <output .zip>
+       make_package.py --record        before a release: adds this version's files to tools/shipped.txt
 Needs the DLLs in Assets/BakeryVulkan/Files and third_party (see build_release.sh). Needs no file of Bakery.
-Every asset ID (GUID) is fixed: either listed here, or made from the path.
+Every asset ID (GUID) is fixed: either listed here, or made from the path. tools/shipped.txt has every file of every
+release. Files in it that this version no longer has go into old_files.txt, and the editor script deletes them after an update.
 """
 import hashlib
 import os
@@ -35,12 +37,15 @@ for version in ("2.4.1", "2.5.1"):
         FILES[BAKERY + "oidn-%s/%s.dll" % (version, part)] = "third_party/oidn-%s/%s.dll" % (version, part)
 # Unity puts these into Bakery's folder itself, after it has saved the original files
 UNITY_ONLY = {OWN + p: OWN + p for p in ("Editor/BakeryVulkanFiles.cs", "Editor/BakeryVulkanWindow.cs", "Files/optix.bytes", "Files/oidn2.bytes")}
+SHIPPED = "tools/shipped.txt"
+OLD_FILES = OWN + "Files/old_files.txt"
 # for installing by hand, under Bakery's names
 ZIP_ONLY = {
     BAKERY + "optix.6.0.0.dll": OWN + "Files/optix.bytes",
     BAKERY + "optix.1.dll": OWN + "Files/optix.bytes",
     BAKERY + "OIDN2.dll": OWN + "Files/oidn2.bytes",
     BAKERY + "cudart64_91.dll": OWN + "Files/oidn2.bytes",
+    BAKERY + "nvcuda.dll": OWN + "Files/oidn2.bytes",
 }
 # The first packages gave these files other IDs than the ones made from the path.
 IDS = {
@@ -105,7 +110,44 @@ def read(path):
         return f.read()
 
 
+def guid_of(asset):
+    return IDS.get(asset) or hashlib.md5(asset.encode()).hexdigest()
+
+
+def shipped():
+    """Every released file as (checksum, GUID, path)."""
+    return [tuple(line.split(" ", 2)) for line in read(SHIPPED).decode().splitlines()]
+
+
+def current():
+    return [(hashlib.sha256(read(own)).hexdigest(), guid_of(asset), asset) for asset, own in sorted({**FILES, **UNITY_ONLY}.items())]
+
+
+def old_files():
+    """The text of old_files.txt. Stops if a file is not recorded, or would get another GUID than in an earlier release."""
+    known, now = shipped(), current()
+    paths = {asset for _, _, asset in known}
+    for entry in now:
+        if entry[2] not in paths:
+            sys.exit("%s is not in %s. Run make_package.py --record." % (entry[2], SHIPPED))
+        if entry not in known:
+            print("warning: this version of %s is not in %s, so a later update could not delete it" % (entry[2], SHIPPED), file=sys.stderr)
+    guids = {asset: guid for _, guid, asset in now}
+    for _, guid, asset in known:
+        if guids.get(asset, guid) != guid:
+            sys.exit("the GUID of %s has changed" % asset)
+    text = "Files that only older versions had. The editor script deletes them if their SHA-256 matches.\n"
+    return (text + "".join("%s %s\n" % (sha, asset) for sha, _, asset in known if asset not in guids)).encode()
+
+
+def record():
+    lines = {" ".join(e) for e in shipped()} | {" ".join(e) for e in current()}
+    with open(os.path.join(ROOT, SHIPPED), "w", newline="\n") as f:
+        f.write("".join(line + "\n" for line in sorted(lines, key=lambda line: line.split(" ", 2)[::-1])))
+
+
 def unity_package(path):
+    old = old_files()
     z = zlib.compressobj(9, zlib.DEFLATED, -15)
     crc = size = 0
     with open(path, "wb") as f:
@@ -120,12 +162,12 @@ def unity_package(path):
         def member(name, data):
             put(header(name, len(data), b"0", 0o644) + data + b"\0" * (-len(data) % 512))
 
-        for asset, own in [(OWN[:-1], None)] + sorted({**FILES, **UNITY_ONLY}.items()):
-            guid = IDS.get(asset) or hashlib.md5(asset.encode()).hexdigest()
+        for asset, own in [(OWN[:-1], None)] + sorted({**FILES, **UNITY_ONLY, OLD_FILES: OLD_FILES}.items()):
+            guid = guid_of(asset)
             meta = FOLDER_META if own is None else SCRIPT_META if asset.endswith(".cs") else PLUGIN_OFF_META if asset.endswith(".dll") else TEXT_META
             put(header(guid, 0, b"5", 0o755))
             if own:
-                member(guid + "/asset", read(own))
+                member(guid + "/asset", old if asset == OLD_FILES else read(own))
             member(guid + "/asset.meta", ("fileFormatVersion: 2\nguid: %s\n%s" % (guid, meta)).encode())
             member(guid + "/pathname", asset.encode() + b"\n00")
         put(b"\0" * 1024)
@@ -143,6 +185,9 @@ def plain_zip(path):
 
 
 if __name__ == "__main__":
+    if sys.argv[1:] == ["--record"]:
+        record()
+        sys.exit()
     if len(sys.argv) != 3:
         sys.exit(__doc__)
     unity_package(sys.argv[1])

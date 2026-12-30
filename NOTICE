@@ -1,2 +1,6 @@
 BakeryVulkan
 Copyright 2026 NekoWhisperer
+
+This is an unofficial project. It is not made, endorsed or supported by the developer of Bakery, NVIDIA, AMD or Intel.
+Some files have the same names as NVIDIA's because Bakery loads them by name. They are independent replacements and
+contain no NVIDIA code. All product names belong to their owners.

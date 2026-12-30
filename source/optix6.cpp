@@ -14,7 +14,7 @@
 #include <set>
 #include <sstream>
 
-const char* const kVersion = "0.8.0";
+const char* const kVersion = "0.9.0";
 typedef size_t RTsize;
 enum RTresult {
     RT_SUCCESS = 0, RT_ERROR_INVALID_CONTEXT = 0x500, RT_ERROR_INVALID_VALUE = 0x501, RT_ERROR_MEMORY_ALLOCATION_FAILED = 0x502,
@@ -421,6 +421,7 @@ struct Ctx : Obj {
         case FMT_USHORT + 1: f = norm ? VK_FORMAT_R16G16_UNORM : VK_FORMAT_R16G16_UINT; s->integer = !norm; break;
         case FMT_USHORT + 3: f = norm ? VK_FORMAT_R16G16B16A16_UNORM : VK_FORMAT_R16G16B16A16_UINT; s->integer = !norm; break;
         case FMT_UINT: f = VK_FORMAT_R32_UINT; s->integer = true; break;
+        case FMT_UINT + 1: f = VK_FORMAT_R32G32_UINT; s->integer = true; break;
         case FMT_UINT + 3: f = VK_FORMAT_R32G32B32A32_UINT; s->integer = true; break;
         }
         if (f == VK_FORMAT_UNDEFINED) {
@@ -1820,6 +1821,27 @@ API rtVariableSetObject(Variable* v, Obj* o) {
 }
 
 // ---- programs
+// The preview writes a negative number for a sun without a cloud shadow. Bakery only loads a texture if it is above 0, but
+// these programs also read one if it is negative. That texture does not exist, and the sun would be missing.
+static void ignoreMissingCloudShadow(std::string& text) {
+    size_t at = text.find("globalLights;");
+    // the third vector of the light that is read holds the number in its last part
+    for (int i = 0; i < 3 && at != std::string::npos; i++) {
+        at = text.find("ld.v4.f32", at + 1);
+    }
+    size_t close = at == std::string::npos ? at : text.find('}', at), open = close == std::string::npos ? close : text.rfind('%', close);
+    if (open == std::string::npos || open < at) {
+        return;
+    }
+    const std::string test = "setp.neu.f32", rest = ", " + text.substr(open, close - open) + ", 0f00000000;";
+    at = text.find(rest, close);
+    size_t line = at == std::string::npos ? at : text.rfind('\n', at);
+    line = line == std::string::npos ? line : text.find(test, line);
+    if (line < at) {
+        text.replace(line, test.size(), "setp.gt.f32");
+    }
+}
+
 // Bakery's height map programs compute the normal in a box of size 1 and never bring it to world size. Slopes then look
 // much steeper than they are, which moves sample points away and drops bounced light.
 static void scaleHeightmapNormal(std::string& text) {
@@ -1875,6 +1897,8 @@ API rtProgramCreateFromPTXFile(Ctx* c, const char* file, const char* entry, Prog
                 }
                 if (!strncmp(file, "heightfield", 11)) {
                     scaleHeightmapNormal(text);
+                } else if (!strncmp(file, "lmPreview", 9)) {
+                    ignoreMissingCloudShadow(text);
                 }
                 mod = PtxModule::parse(file, text);
             }

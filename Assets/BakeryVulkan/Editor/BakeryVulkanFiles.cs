@@ -16,9 +16,13 @@ public static class BakeryVulkanFiles {
         public string version;
     }
 
-    public static readonly string[] kNames = {"optix.6.0.0.dll", "optix.1.dll", "OIDN2.dll", "cudart64_91.dll"};
+    public static readonly string[] kNames = {"optix.6.0.0.dll", "optix.1.dll", "OIDN2.dll", "cudart64_91.dll", kDriver};
     // The package has them under these names, so that importing it never overwrites a file of Bakery.
-    static readonly string[] kPackaged = {"optix.bytes", "optix.bytes", "oidn2.bytes", "oidn2.bytes"};
+    static readonly string[] kPackaged = {"optix.bytes", "optix.bytes", "oidn2.bytes", "oidn2.bytes", "oidn2.bytes"};
+    // Bakery 1.98 and newer take this one from Nvidia's driver. Bakery has no original of it, and ours would hide the one
+    // of the driver, so with the original files there must be none.
+    const string kDriver = "nvcuda.dll";
+    const string kDriverMeta = "fileFormatVersion: 2\nguid: 8ca3d054f4a6b9d60a5d56176a151d18\nPluginImporter:\n  serializedVersion: 2\n  iconMap: {}\n  executionOrder: {}\n  isPreloaded: 0\n  isOverridable: 0\n  platformData:\n    data:\n      first:\n        Any: \n      second:\n        enabled: 0\n        settings: {}\n    data:\n      first:\n        Editor: Editor\n      second:\n        enabled: 0\n        settings:\n          DefaultValueInitialized: true\n  userData: \n  assetBundleName: \n  assetBundleVariant: \n";
     static readonly Dictionary<string, State> known = new Dictionary<string, State>();
     static bool waiting;
 
@@ -105,6 +109,9 @@ public static class BakeryVulkanFiles {
         State[] s = new State[kNames.Length];
         for (int i = 0; i < s.Length; i++) {
             s[i] = Look(Path.Combine(BakeryFolder, kNames[i]));
+            if (kNames[i] == kDriver && s[i].kind == Kind.Missing) {
+                s[i].kind = Kind.Original;
+            }
         }
         return s;
     }
@@ -120,7 +127,7 @@ public static class BakeryVulkanFiles {
     public static List<string> MissingOriginals() {
         List<string> list = new List<string>();
         foreach (string name in kNames) {
-            if (Look(Path.Combine(OriginalsFolder, name)).kind != Kind.Original) {
+            if (name != kDriver && Look(Path.Combine(OriginalsFolder, name)).kind != Kind.Original) {
                 list.Add(name);
             }
         }
@@ -143,8 +150,58 @@ public static class BakeryVulkanFiles {
         waiting = false;
         try {
             Check();
+            RemoveOld();
         } catch (Exception e) {
             UnityEngine.Debug.LogError("BakeryVulkan could not check Bakery's files: " + e.Message);
+        }
+    }
+
+    // Importing a package adds and replaces files, but never deletes one. So files that only older versions had are
+    // removed here. The list has each one with the checksum of every released copy, and a file that differs stays.
+    static void RemoveOld() {
+        string list = Path.Combine(PackageFolder, "old_files.txt");
+        if (!File.Exists(list)) {
+            return;
+        }
+        for (int i = 0; i < kNames.Length; i++) {
+            // An older version that the user kept may still need its files.
+            string path = Path.Combine(BakeryFolder, kNames[i]);
+            if (Look(path).kind == Kind.Ours && !Same(path, Path.Combine(PackageFolder, kPackaged[i]))) {
+                return;
+            }
+        }
+        List<string> removed = new List<string>();
+        foreach (string line in File.ReadAllLines(list)) {
+            // <SHA-256> <path in the project>
+            string asset = line.Length > 65 ? line.Substring(65) : "";
+            bool own = asset.StartsWith("Assets/BakeryVulkan/") || asset.StartsWith("Assets/Editor/x64/Bakery/oidn-");
+            if (!own || asset.Contains("..") || Array.IndexOf(kNames, Path.GetFileName(asset)) >= 0) {
+                continue;
+            }
+            string path = Path.Combine(Path.GetDirectoryName(Application.dataPath), asset);
+            if (!File.Exists(path) || Checksum(path) != line.Substring(0, 64)) {
+                continue;
+            }
+            // also deletes the .meta file
+            if (!AssetDatabase.DeleteAsset(asset)) {
+                UnityEngine.Debug.LogWarning("BakeryVulkan: " + asset + " is left over from an older version and could not be deleted.");
+                continue;
+            }
+            removed.Add(asset);
+            string folder = Path.GetDirectoryName(path);
+            if (Directory.Exists(folder) && Directory.GetFileSystemEntries(folder).Length == 0) {
+                AssetDatabase.DeleteAsset(asset.Substring(0, asset.LastIndexOf('/')));
+            }
+        }
+        if (removed.Count > 0) {
+            UnityEngine.Debug.Log("BakeryVulkan: removed files that only older versions used:\n" + string.Join("\n", removed.ToArray()));
+        }
+    }
+
+    static string Checksum(string path) {
+        using (System.Security.Cryptography.SHA256 sha = System.Security.Cryptography.SHA256.Create())
+        using (FileStream f = File.OpenRead(path)) {
+            return BitConverter.ToString(sha.ComputeHash(f)).Replace("-", "").ToLowerInvariant();
         }
     }
 
@@ -155,17 +212,20 @@ public static class BakeryVulkanFiles {
         SaveOriginals();
         State[] now = Installed();
         string choice = Choice;
-        if (Any(now, Kind.Original) && choice != "nvidia") {
+        bool bakerysOwn = Array.Exists(kNames, delegate(string n) { return n != kDriver && Look(Path.Combine(BakeryFolder, n)).kind == Kind.Original; });
+        if (bakerysOwn && choice != "nvidia") {
             string text = choice == "" ? "Bakery uses its original files now. They only work with an Nvidia card.\n\nUse BakeryVulkan instead? It works with AMD, Intel and Nvidia cards that have hardware ray tracing."
                                        : "Bakery's original files are back, probably from an update or an import. They only work with an Nvidia card.\n\nSwitch to BakeryVulkan again?";
             if (EditorUtility.DisplayDialog("BakeryVulkan", text + "\n\nThe original files are saved, and you can switch in Bakery's menu under \"Vulkan settings\".", "Use BakeryVulkan", "Keep the original files")) {
                 Report(Use(true));
             } else {
                 Choice = "nvidia";
+                RemoveDriver(now);
             }
             return;
         }
         if (choice == "nvidia" || !Any(now, Kind.Ours)) {
+            RemoveDriver(now);
             return;
         }
         string old = null;
@@ -185,6 +245,17 @@ public static class BakeryVulkanFiles {
         }
     }
 
+    // Bakery's own package can bring back the four original files, but it leaves our fifth one there.
+    static void RemoveDriver(State[] now) {
+        bool alone = now[now.Length - 1].kind == Kind.Ours;
+        for (int i = 0; i + 1 < now.Length; i++) {
+            alone = alone && now[i].kind == Kind.Original;
+        }
+        if (alone) {
+            Report(Use(false));
+        }
+    }
+
     static void Report(string error) {
         if (error == null) {
             UnityEngine.Debug.Log("BakeryVulkan: the files in Bakery's folder were replaced.");
@@ -200,7 +271,7 @@ public static class BakeryVulkanFiles {
     static void SaveOriginals() {
         foreach (string name in kNames) {
             string from = Path.Combine(BakeryFolder, name), to = Path.Combine(OriginalsFolder, name);
-            if (Look(from).kind == Kind.Original && !Same(from, to)) {
+            if (name != kDriver && Look(from).kind == Kind.Original && !Same(from, to)) {
                 Directory.CreateDirectory(OriginalsFolder);
                 Copy(from, to);
             }
@@ -208,7 +279,7 @@ public static class BakeryVulkanFiles {
     }
 
     // ---- replacing the files
-    // Returns null, or what went wrong. All four files change, or none.
+    // Returns null, or what went wrong. All files change, or none.
     public static string Use(bool vulkan) {
         if (BakeryVulkanWindow.Baking()) {
             return "Bakery is baking. Try again when it is done.";
@@ -219,6 +290,9 @@ public static class BakeryVulkanFiles {
             SaveOriginals();
             string[] from = new string[kNames.Length];
             for (int i = 0; i < kNames.Length; i++) {
+                if (!vulkan && kNames[i] == kDriver) {
+                    continue;       // is deleted
+                }
                 from[i] = vulkan ? Path.Combine(PackageFolder, kPackaged[i]) : Path.Combine(OriginalsFolder, kNames[i]);
                 if (Look(from[i]).kind != (vulkan ? Kind.Ours : Kind.Original)) {
                     return vulkan ? "The file " + from[i] + " is missing or damaged. Import the BakeryVulkan package again."
@@ -228,7 +302,7 @@ public static class BakeryVulkanFiles {
             Directory.CreateDirectory(undo);
             for (int i = 0; i < kNames.Length; i++) {
                 string to = Path.Combine(BakeryFolder, kNames[i]), old = Path.Combine(undo, kNames[i]);
-                if (Same(from[i], to)) {
+                if (from[i] == null ? Look(to).kind != Kind.Ours : Same(from[i], to)) {
                     continue;
                 }
                 if (File.Exists(old)) {
@@ -238,7 +312,16 @@ public static class BakeryVulkanFiles {
                     Copy(to, old);
                 }
                 changed.Add(i);
+                if (from[i] == null) {
+                    File.SetAttributes(to, FileAttributes.Normal);
+                    File.Delete(to);
+                    File.Delete(to + ".meta");
+                    continue;
+                }
                 Copy(from[i], to);
+                if (kNames[i] == kDriver && !File.Exists(to + ".meta")) {
+                    File.WriteAllText(to + ".meta", kDriverMeta);
+                }
             }
             Choice = vulkan ? "vulkan" : "nvidia";
         } catch (Exception e) {
@@ -247,11 +330,17 @@ public static class BakeryVulkanFiles {
                 string to = Path.Combine(BakeryFolder, kNames[i]), old = Path.Combine(undo, kNames[i]);
                 try {
                     if (File.Exists(old)) {
+                        if (kNames[i] == kDriver && !File.Exists(to + ".meta")) {
+                            File.WriteAllText(to + ".meta", kDriverMeta);
+                        }
                         if (!Same(old, to)) {
                             Copy(old, to);
                         }
-                    } else if (File.Exists(to)) {
+                    } else {
                         File.Delete(to);
+                        if (kNames[i] == kDriver) {
+                            File.Delete(to + ".meta");
+                        }
                     }
                 } catch (Exception e2) {
                     text += "\n" + kNames[i] + " could not be put back: " + e2.Message + "\nThe previous file is in " + undo;

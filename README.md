@@ -1,16 +1,22 @@
-# Bakery 1.97 on AMD (Vulkan ray tracing)
+# Bakery on AMD (Vulkan ray tracing)
 
 Idea, direction and testing by NekoWhisperer. Code by Claude (Anthropic's AI).
 
+This is an unofficial project. It is not made, endorsed or supported by the developer of Bakery, NVIDIA, AMD or Intel.
+Some files have the same names as NVIDIA's because Bakery loads them by name. They are independent replacements and
+contain no NVIDIA code. All product names belong to their owners.
+
 You need your own copy of Bakery. This repository and its packages contain no files of Bakery or Nvidia.
 
-This package replaces four files of Bakery:
+Made for Bakery 1.97 to 1.987.1. This package replaces four files of Bakery and adds a fifth one:
 
 - `optix.6.0.0.dll` (RTX mode) and `optix.1.dll` (non-RTX mode), the Nvidia libraries that Bakery's lightmappers use to
   reach the GPU. Both replacements are the same DLL, which does the work through Vulkan ray tracing.
 - `OIDN2.dll` and `cudart64_91.dll`, which Bakery's OpenImageDenoise2 denoiser uses. Both replacements are the same small
   DLL. It hands the images to an official Open Image Denoise build, which can use AMD GPUs. Two builds are included in
   the folders `oidn-2.4.1` and `oidn-2.5.1`, for older and newer AMD drivers.
+- `nvcuda.dll`, the same small DLL once more. The denoisers of Bakery 1.98 and newer do not start without this file,
+  which normally comes with Nvidia's driver. Bakery then says that your CPU does not support OpenImageDenoise.
 
 A window in the Bakery menu switches between these files and the original ones. No Bakery script is changed.
 
@@ -21,21 +27,22 @@ Requirements: 64-bit Windows, a current graphics driver, and a GPU with hardware
 
 1. Import Bakery first, if it is not in the project yet.
 2. In Unity, choose **Assets > Import Package > Custom Package** and select
-   `BakeryVulkan-AMD-v0.8.0.unitypackage`. Keep every item ticked and click **Import**.
-   When Unity asks whether to use BakeryVulkan, click **Use BakeryVulkan**. If you had version 0.7.0 or older, it asks whether
-   to replace that version: click **Use version 0.8.0**.
+   `BakeryVulkan-AMD-v0.9.0.unitypackage`. Keep every item ticked and click **Import**.
+   When Unity asks whether to use BakeryVulkan, click **Use BakeryVulkan**. If you had an older version, it asks whether
+   to replace it: click **Use version 0.9.0**.
    The original files are saved first, in `Assets/BakeryVulkan/Originals~`. Unity ignores that folder.
    (By hand instead: with Unity closed, copy the folder `Assets` from the zip over the one in your project. Back up the
-   four original DLLs first, and leave the `.meta` files as they are.)
+   four original DLLs first, and leave the `.meta` files as they are. Delete `nvcuda.dll` if you put the originals back.)
 3. Run **Bakery > Utilities > Detect optimal settings**
    (it can be under **Tools > Bakery**).
 4. The result should be:
-   - RTX ray-tracing: **yes**
+   - RTX ray-tracing: **yes** (Bakery 1.98 and newer list this as OptiX 6.0. OptiX 9.0 is **no**, see below.)
    - Non-RTX ray-tracing: **yes**
    - OptiX 5.1, 6.0 and 7.2 denoisers: no
    - OpenImageDenoise: **yes**
    - OpenImageDenoise2 (CUDA): **yes** (it no longer needs CUDA, but Bakery still shows that name)
 5. Click **Set recommended as default**, not OK. OK shows the result without applying it.
+   Then run this detection again after each update of Bakery, because it stores the results.
    When Bakery asks whether your GPU has RT cores, answer **Yes**.
 6. Bake a small scene first.
 
@@ -45,8 +52,8 @@ If Bakery says "This scene has RTX disabled", choose **Always enable**.
 
 **Bakery > Vulkan settings** (it can be under **Tools > Bakery**). It is locked while Bakery is baking. A change counts from the next bake on.
 
-- **Files in use:** BakeryVulkan, or the original files, which need an Nvidia card. All four files change together, or none
-  if something goes wrong. Only the contents change, so the asset IDs (GUIDs) stay the same. If a Bakery update or
+- **Files in use:** BakeryVulkan, or the original files, which need an Nvidia card. All files change together, or none
+  if something goes wrong. With the original files, `nvcuda.dll` is removed, so that it cannot hide the one from Nvidia's driver. Only the contents change, so the asset IDs (GUIDs) stay the same. If a Bakery update or
   import puts the original files back, the tool saves them and asks which ones to use.
 - **No saved originals?** That happens if version 0.7.0 or older was installed first, because it overwrote them. You only
   need them to go back to the original files. Import only `optix.6.0.0.dll`, `optix.1.dll`, `OIDN2.dll` and `cudart64_91.dll`
@@ -76,6 +83,7 @@ is stored per project.
 - **OpenImageDenoise** is Bakery's own older version (1.2.0). It always runs on the CPU, and this package does not change it.
 - To choose one: the **Denoiser** setting in Bakery's Render Lightmap window. It is stored per scene.
 - On a PC with an Nvidia card, the OptiX denoisers need the original files. The OptiX 7 denoiser needs only `cudart64_91.dll` of them.
+  With BakeryVulkan's files and Bakery 1.98 or newer, OpenImageDenoise2 runs on the CPU on such a PC.
 
 ## Terrain optimization
 
@@ -92,6 +100,16 @@ compare both ways once for your scene.
 - Limits of Bakery: painted terrain holes are ignored, and a terrain cannot be part of a Bakery lightmap group.
 - Bakery's terrain programs treat slopes as much steeper than they are, which darkens bounced light and moves sample
   points. This package corrects that, so the result matches RTX mode.
+
+## Bakery Real-Time Preview
+
+The add-on uses the same DLL, so there is nothing to set up. Leave **Enable caustics** off, see below.
+
+## OptiX 9 (Bakery 1.98 and newer)
+
+Bakery 1.98 added a second RTX lightmapper, `ftraceRTX9.exe`. It loads OptiX 9 from Nvidia's driver in the Windows folder, not from a file
+in Bakery's folder, so this package cannot replace it there. Bakery notices that it does not run and uses the OptiX 6 lightmapper, which runs
+on Vulkan. Only the features that Bakery ties to OptiX 9 are missing: caustics and "Trace instances".
 
 ## If something goes wrong
 
@@ -121,12 +139,20 @@ With the log set to "Everything", `log.txt` has one line for each step with its 
 ## Going back to an earlier version
 
 Delete the folder `Assets/BakeryVulkan/Editor`, or this version offers to replace the older one again. Close Unity and
-open it again, then import `BakeryVulkan-AMD-v0.7.0.unitypackage` (or `-v0.6.0`, `-v0.5.0` and so on). With the log set to "Everything", it
-shows which version ran: "BakeryVulkan 0.8.0", "BakeryVulkan 0.7.0" and so on. Versions before 0.6.0
+open it again, then import `BakeryVulkan-AMD-v0.8.0.unitypackage` (or `-v0.7.0`, `-v0.6.0` and so on). With the log set to "Everything", it
+shows which version ran: "BakeryVulkan 0.9.0", "BakeryVulkan 0.8.0" and so on. Versions before 0.6.0
 only have RTX mode, so turn it on before you go back. Set the denoiser back to **OpenImageDenoise** before you go to a
 version before 0.7.0.
 
-In the git repository, the tags `v0.1.0` to `v0.8.0` are these versions.
+In the git repository, the tags `v0.1.0` to `v0.9.0` are these versions.
+
+## What changed in version 0.9.0
+
+- OpenImageDenoise and OpenImageDenoise2 work with Bakery 1.98 and newer (tested with 1.987.1).
+- Bakery Real-Time Preview (a separate add-on) works. Before, it stopped with "Error 1287: unsupported texture format 282".
+  A sun without a cloud shadow is no longer missing there. That is a mistake in the programs of the preview, which this package corrects.
+- After an update, the tool deletes files that only older versions of this package had, if you have not changed them. So far there are none.
+- Lightmapping is unchanged.
 
 ## What changed in version 0.8.0
 
@@ -185,7 +211,7 @@ can replace the DLL itself. The checksums detect damage, not deliberate tamperin
 
 ## Uninstall
 
-Set **Files in use** to the original files. If they are not saved, delete `Assets/BakeryVulkan/Editor` and import the four
+Set **Files in use** to the original files. If they are not saved, delete `Assets/BakeryVulkan/Editor` and `nvcuda.dll`, and import the four
 files from Bakery's own package. Then delete
 `Assets/BakeryVulkan` and the folders `oidn-2.4.1` and `oidn-2.5.1` in `Assets/Editor/x64/Bakery`. You can also delete `%LOCALAPPDATA%\BakeryVulkan`.
 
@@ -194,15 +220,19 @@ files from Bakery's own package. Then delete
 Bakery's own unmodified lightmapper was run with this library on a software Vulkan device, because
 no AMD card was available. NekoWhisperer confirmed an earlier version on an RX 6700 XT, and
 reports that version 0.3.0 stopped the stutter there, and that version 0.5.0 cut a bake with a 34 million triangle terrain from 24 to 17
-minutes. No result from a real AMD GPU is known yet for Terrain optimization (version 0.6.0), OpenImageDenoise2 (version 0.7.0) and the speed test (version 0.8.0).
+minutes. No result from a real AMD GPU is known yet for Terrain optimization (version 0.6.0), OpenImageDenoise2 (version 0.7.0), the speed test (version 0.8.0) and the preview (version 0.9.0).
 
-- In RTX mode, version 0.8.0 gives byte-identical files to the earlier versions in 23 test passes (33 files), also when the memory that
+- In RTX mode, version 0.9.0 gives byte-identical files to the earlier versions in 23 test passes (33 files), also when the memory that
   Bakery fills starts with garbage. It also passed with every allocation of the DLL guarded against
   overruns and use after free.
 - In non-RTX mode, 22 light and mixing passes match RTX mode. On a test terrain, sun, sky, AO, bounce light and
   sample points match a bake of the same terrain as a mesh.
 - OpenImageDenoise2 was run on the CPU only, with both included builds. Color, shadow mask and SH lightmaps come out as with
   Bakery's OpenImageDenoise. A simulated GPU failure continues on the CPU with the same result.
+- Real-Time Preview was run with the lightmapper of Bakery 1.97 in both modes: sun shadow, sky and point light, a light change while
+  it runs, HDR, AO, the picture in the scene view and its own window, and cloud shadows. Its other programs were only compiled. It was not tested inside Unity.
+- Bakery 1.987.1: its RTX lightmapper and its programs for light are the same files as in 1.97. The other lightmapper, both denoisers, the
+  preview and the steps of "Detect optimal settings" were run with it. OpenImageDenoise2 gives the same files as with 1.97.
 - The choice of the card was tested with two software devices, also with one that fails.
 - The window and the switching of files were tested outside Unity with stand-ins for Unity's functions, not yet inside Unity.
 - `tests/native` runs the DLL's code under AddressSanitizer, and makes Vulkan calls and allocations fail one at a time.
@@ -218,8 +248,10 @@ minutes. No result from a real AMD GPU is known yet for Terrain optimization (ve
 ## Building it
 
 `tools/build_release.sh` builds the DLLs from source on Ubuntu 24.04 and makes the `.unitypackage` and the `.zip` in `out/`. It
-downloads the libraries that it needs. On GitHub, the workflow `Release` does this when a version tag such as `v0.8.0` is pushed, or
-by hand under **Actions**. It makes a draft release. Test the files, then publish the draft. GitHub adds the source code as a
+downloads the libraries that it needs. On GitHub, the workflow `Release` does this when a version tag such as `v0.9.0` is pushed, or
+by hand under **Actions**. It makes a draft release with the DLLs from that build, and its notes link the commit and the build run.
+In a public repository it also signs where the files come from: `gh attestation verify <file> --repo <owner>/<repository>` checks that.
+Test the files, then publish the draft. GitHub adds the source code as a
 zip itself.
 
 ## License
