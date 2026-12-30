@@ -142,6 +142,7 @@ public static class BakeryVulkanFiles {
 
     // ---- the check after Unity has started, and after an import
     public static void CheckSoon() {
+        known.Clear();      // A new file can have the size and the date of the old one.
         if (!waiting && !UnityEditorInternal.InternalEditorUtility.inBatchMode) {
             waiting = true;
             EditorApplication.update += WhenIdle;
@@ -154,6 +155,7 @@ public static class BakeryVulkanFiles {
         }
         EditorApplication.update -= WhenIdle;
         waiting = false;
+        known.Clear();
         string outdated = Outdated();
         if (outdated != null) {
             if (!Recompile()) {
@@ -188,6 +190,12 @@ public static class BakeryVulkanFiles {
         }
         SessionState.SetString(key, wanted);
         foreach (string name in new string[] {"BakeryVulkanFiles.cs", "BakeryVulkanWindow.cs"}) {
+            // All packages up to 1.0.0-dev.40 have the same date, and Unity takes a file with the date of the old one for unchanged.
+            try {
+                File.SetLastWriteTimeUtc(Path.Combine(Application.dataPath, "BakeryVulkan/Editor/" + name), DateTime.UtcNow);
+            } catch (Exception) {
+                // then Unity may go on with the old scripts, and the next check shows the warning
+            }
             AssetDatabase.ImportAsset("Assets/BakeryVulkan/Editor/" + name, ImportAssetOptions.ForceUpdate);
         }
 #if UNITY_2019_3_OR_NEWER

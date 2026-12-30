@@ -12,11 +12,11 @@ import os
 import re
 import struct
 import sys
+import time
 import zipfile
 import zlib
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-MTIME = 1767000000
 OWN = "Assets/BakeryVulkan/"
 BAKERY = "Assets/Editor/x64/Bakery/"
 FILES = {
@@ -100,7 +100,7 @@ def header(name, size, kind, mode):
     b[100:108] = b"%06o\0\0" % mode
     b[108:116] = b[116:124] = b"001750\0\0"
     b[124:136] = b"%11o\0" % size
-    b[136:148] = b"%011o\0" % MTIME
+    b[136:148] = b"%011o\0" % date()
     b[148:156] = b" " * 8
     b[156:157] = kind
     b[257:265] = b"ustar\x0000"
@@ -117,6 +117,10 @@ def read(path):
 
 def version():
     return re.search(r'BAKERYVK_VERSION "(.*)"', read("source/version.h").decode()).group(1)
+
+
+def date():
+    return int(re.search(r"BAKERYVK_DATE (\d+)", read("source/version.h").decode()).group(1))
 
 
 def content(path):
@@ -183,7 +187,7 @@ def unity_package(path):
     z = zlib.compressobj(9, zlib.DEFLATED, -15)
     crc = size = 0
     with open(path, "wb") as f:
-        f.write(b"\x1f\x8b\x08\0" + struct.pack("<I", MTIME) + b"\x02\x03")
+        f.write(b"\x1f\x8b\x08\0" + struct.pack("<I", date()) + b"\x02\x03")
 
         def put(data):
             nonlocal crc, size
@@ -210,7 +214,7 @@ def unity_package(path):
 def plain_zip(path):
     with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as z:
         for name, own in sorted({**{k.replace(*MOVED).replace(OWN, ""): v for k, v in FILES.items()}, **ZIP_ONLY}.items()):
-            info = zipfile.ZipInfo(name, (2026, 1, 1, 0, 0, 0))
+            info = zipfile.ZipInfo(name, time.gmtime(date())[:6])
             info.compress_type = zipfile.ZIP_DEFLATED
             info.external_attr = 0o644 << 16
             z.writestr(info, content(own))

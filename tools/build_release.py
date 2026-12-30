@@ -15,6 +15,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 import zipfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -77,10 +78,14 @@ def write_version():
         base = version.split("-")[0]        # can be after the one in VERSION
     if not re.fullmatch(re.escape(base) + r"(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?", version):
         sys.exit("This build would be version \"%s\", but the file VERSION says %s" % (version, base))
+    # The date of all files in the packages. Unity takes a script for unchanged if a new version has the date of the old one.
+    # It is the date of the commit, so that two builds of the same commit give identical files.
+    clean = os.path.exists(".git") and not ask_git("status", "--porcelain")
+    date = int(clean and ask_git("log", "-1", "--format=%ct") or time.time())
     # Windows has a second field, only for numbers.
     numbers = base.replace(".", ",") + ",0"
     with open("source/version.h", "w", newline="\n") as f:
-        f.write("// made by tools/build_release.py\n#define BAKERYVK_VERSION \"%s\"\n#define BAKERYVK_NUMBERS %s\n" % (version, numbers))
+        f.write("// made by tools/build_release.py\n#define BAKERYVK_VERSION \"%s\"\n#define BAKERYVK_NUMBERS %s\n#define BAKERYVK_DATE %d\n" % (version, numbers, date))
     return version
 
 
