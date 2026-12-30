@@ -69,6 +69,13 @@ std::wstring ownFolder() {
     return path.substr(0, path.find_last_of(L'\\') + 1);
 }
 
+// without "..", which LoadLibraryExW does not promise to accept
+std::wstring fullPath(const std::wstring& path) {
+    std::wstring full(32768, 0);
+    full.resize(GetFullPathNameW(path.c_str(), (DWORD)full.size(), &full[0], nullptr));
+    return full;
+}
+
 // The log, the settings and the choice of the card belong to optix.6.0.0.dll of BakeryVulkan. Bakery's denoiser loads it
 // up to version 1.97 only.
 FARPROC shared(const char* name) {
@@ -125,7 +132,16 @@ bool load() {
     bool hip6 = !hip7 && LoadLibraryExW(L"amdhip64_6.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     runtime = hip7 ? "amdhip64_7.dll" : hip6 ? "amdhip64_6.dll" : runtime;
     const wchar_t* folder = hip6 ? L"oidn-2.4.1" : L"oidn-2.5.1";
-    std::wstring path = ownFolder() + folder + L"\\";
+    // In Unity it is in the folder of the package, and after installing by hand next to this DLL.
+    const wchar_t* place = L"Assets/BakeryVulkan/Files";
+    std::wstring path = fullPath(ownFolder() + L"..\\..\\..\\BakeryVulkan\\Files\\" + folder + L"\\");
+    if (GetFileAttributesW((path + L"OpenImageDenoise.dll").c_str()) == INVALID_FILE_ATTRIBUTES) {
+        std::wstring beside = ownFolder() + folder + L"\\";
+        if (GetFileAttributesW((beside + L"OpenImageDenoise.dll").c_str()) != INVALID_FILE_ATTRIBUTES) {
+            place = L"Assets/Editor/x64/Bakery";
+            path = beside;
+        }
+    }
     // With our nvcuda.dll in the process, its CUDA part would get ours instead of the one from Nvidia's driver.
     if (GetModuleHandleW(L"nvcuda.dll") && GetProcAddress(GetModuleHandleW(L"nvcuda.dll"), "bakeryvkMarker")) {
         HMODULE crt = GetModuleHandleW(L"ucrtbase.dll");
@@ -141,7 +157,7 @@ bool load() {
     if (!m) {
         failure = "cannot load OpenImageDenoise.dll, error " + std::to_string(GetLastError());
         // not the full path, because that can contain the user's name
-        note(true, "Denoiser: %s (Assets/Editor/x64/Bakery/%ls/OpenImageDenoise.dll)", failure.c_str(), folder);
+        note(true, "Denoiser: %s (%ls/%ls/OpenImageDenoise.dll)", failure.c_str(), place, folder);
         return false;
     }
     ok = true;

@@ -26,8 +26,7 @@ public static class BakeryVulkanFiles {
     // of the driver, so with the original files there must be none.
     const string kDriver = "nvcuda.dll";
     const string kDriverMeta = "fileFormatVersion: 2\nguid: 8ca3d054f4a6b9d60a5d56176a151d18\nPluginImporter:\n  serializedVersion: 2\n  iconMap: {}\n  executionOrder: {}\n  isPreloaded: 0\n  isOverridable: 0\n  platformData:\n    data:\n      first:\n        Any: \n      second:\n        enabled: 0\n        settings: {}\n    data:\n      first:\n        Editor: Editor\n      second:\n        enabled: 0\n        settings:\n          DefaultValueInitialized: true\n  userData: \n  assetBundleName: \n  assetBundleVariant: \n";
-    // Open Image Denoise for newer and older AMD drivers. OIDN2.dll looks for these folders next to itself. They are moved
-    // and not copied, because they have 130 MB. The package has them in its own folder.
+    // Open Image Denoise for newer and older AMD drivers. OIDN2.dll loads it from these folders in the folder of the package.
     static readonly string[] kFolders = {"oidn-2.5.1", "oidn-2.4.1"};
     static readonly Dictionary<string, State> known = new Dictionary<string, State>();
     static bool waiting;
@@ -163,23 +162,16 @@ public static class BakeryVulkanFiles {
             return;
         }
         try {
-            TidyFolders();
             List<string> broken = Choice == "nvidia" ? new List<string>() : Broken(false);
             Alert(broken);
             if (broken.Count > 0) {
                 return;
             }
             Check();
-            TidyFolders();
+            BringBackFolders();
             RemoveOld();
         } catch (Exception e) {
             UnityEngine.Debug.LogError("BakeryVulkan could not check Bakery's files: " + e.Message);
-        }
-    }
-
-    static void TidyFolders() {
-        if (PlaceFolders(Look(Path.Combine(BakeryFolder, "OIDN2.dll")).kind == Kind.Ours)) {
-            AssetDatabase.Refresh();
         }
     }
 
@@ -516,7 +508,6 @@ public static class BakeryVulkanFiles {
                     File.WriteAllText(to + ".meta", kDriverMeta);
                 }
             }
-            PlaceFolders(vulkan);
             Choice = vulkan ? "vulkan" : "nvidia";
         } catch (Exception e) {
             string text = "The files could not be replaced: " + e.Message;
@@ -540,11 +531,6 @@ public static class BakeryVulkanFiles {
                     text += "\n" + kNames[i] + " could not be put back: " + e2.Message + "\nThe previous file is in " + undo;
                 }
             }
-            try {
-                PlaceFolders(!vulkan);
-            } catch (Exception e2) {
-                text += "\nThe folders of Open Image Denoise could not be put back: " + e2.Message;
-            }
             return text;
         }
         try {
@@ -556,34 +542,46 @@ public static class BakeryVulkanFiles {
         return null;
     }
 
-    // Moves the folders of Open Image Denoise into Bakery's folder, or back into the one of this package. The .meta files go
-    // with them, so Unity sees the same assets in another place. Returns whether anything had to be moved.
-    static bool PlaceFolders(bool vulkan) {
+    // Up to version 0.11.1 these folders were in Bakery's folder. As long as they are there, Unity also shows the files of a
+    // new package there. An older OIDN2.dll that the user keeps still needs them there.
+    static void BringBackFolders() {
+        string dll = Path.Combine(BakeryFolder, "OIDN2.dll");
+        if (Look(dll).kind == Kind.Ours && !Same(dll, Path.Combine(PackageFolder, "oidn2.bytes"))) {
+            return;
+        }
         bool moved = false;
         foreach (string name in kFolders) {
-            string from = Path.Combine(vulkan ? PackageFolder : BakeryFolder, name), to = Path.Combine(vulkan ? BakeryFolder : PackageFolder, name);
+            string from = Path.Combine(BakeryFolder, name), to = Path.Combine(PackageFolder, name);
             if (!Directory.Exists(from)) {
                 continue;
             }
             moved = true;
-            Directory.CreateDirectory(to);
-            foreach (string file in Directory.GetFiles(from)) {
-                MoveFile(file, Path.Combine(to, Path.GetFileName(file)));
+            // The .meta files go with them, so Unity sees the same assets in another place.
+            if (!Directory.Exists(to)) {
+                Directory.Move(from, to);
+            } else {
+                foreach (string file in Directory.GetFiles(from)) {
+                    MoveFile(file, Path.Combine(to, Path.GetFileName(file)));
+                }
+                Directory.Delete(from);
             }
-            Directory.Delete(from);
             if (File.Exists(from + ".meta")) {
                 MoveFile(from + ".meta", to + ".meta");
             }
         }
-        return moved;
+        if (moved) {
+            AssetDatabase.Refresh();
+        }
     }
 
+    // What the package folder already has is newer.
     static void MoveFile(string from, string to) {
         if (File.Exists(to)) {
-            File.SetAttributes(to, FileAttributes.Normal);
-            File.Delete(to);
+            File.SetAttributes(from, FileAttributes.Normal);
+            File.Delete(from);
+        } else {
+            File.Move(from, to);
         }
-        File.Move(from, to);
     }
 
     // Copies through a second file and compares, so that a full disk or a crash cannot leave half a DLL.

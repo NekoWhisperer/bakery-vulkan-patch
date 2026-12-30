@@ -14,7 +14,7 @@ Made for Bakery 1.97 to 1.987.1. This package replaces four files of Bakery and 
   reach the GPU. Both replacements are the same DLL, which does the work through Vulkan ray tracing.
 - `OIDN2.dll` and `cudart64_91.dll`, which Bakery's OpenImageDenoise2 denoiser uses. Both replacements are the same small
   DLL. It hands the images to an official Open Image Denoise build, which can use AMD GPUs. Two builds are included in
-  the folders `oidn-2.4.1` and `oidn-2.5.1`, for older and newer AMD drivers.
+  the folders `oidn-2.4.1` and `oidn-2.5.1`, for older and newer AMD drivers. They stay in `Assets/BakeryVulkan/Files`.
 - `nvcuda.dll`, the same small DLL once more. The denoisers of Bakery 1.98 and newer do not start without this file,
   which normally comes with Nvidia's driver. Bakery then says that your CPU does not support OpenImageDenoise.
 
@@ -83,8 +83,8 @@ If Bakery says "This scene has RTX disabled", choose **Always enable**.
 **Bakery > Vulkan settings** (it can be under **Tools > Bakery**). It is locked while Bakery is baking. A change counts from the next bake on.
 
 - **Files in use:** BakeryVulkan, or the original files, which need an Nvidia card. All files change together, or none
-  if something goes wrong. With the original files, `nvcuda.dll` is removed, so that it cannot hide the one from Nvidia's driver,
-  and the folders `oidn-2.4.1` and `oidn-2.5.1` move from Bakery's folder to `Assets/BakeryVulkan/Files`. Only the contents of the four DLLs change, so the asset IDs (GUIDs) stay the same. If a Bakery update or
+  if something goes wrong. With the original files, `nvcuda.dll` is removed, so that it cannot hide the one from Nvidia's driver.
+  Only the contents of the four DLLs change, so the asset IDs (GUIDs) stay the same. If a Bakery update or
   import puts the original files back, the tool saves them and asks which ones to use.
 - **No saved originals?** That happens if version 0.7.0 or older was installed first, because it overwrote them. You only
   need them to go back to the original files. Import only `optix.6.0.0.dll`, `optix.1.dll`, `OIDN2.dll` and `cudart64_91.dll`
@@ -177,7 +177,8 @@ With **Log verbosity** set to "Everything", `log.txt` has one line for each step
 
 ## Going back to an earlier version
 
-Delete the folder `Assets/BakeryVulkan/Editor`, or this version offers to replace the older one again. Close Unity and
+Delete the folder `Assets/BakeryVulkan/Editor`, or this version offers to replace the older one again. For version 0.11.0 or older, also
+delete `oidn-2.4.1` and `oidn-2.5.1` in `Assets/BakeryVulkan/Files`, because those versions need them in Bakery's folder. Close Unity and
 open it again, then import the package of the earlier version. With **Log verbosity** set to "Everything", it shows which version ran, for example
 "BakeryVulkan 0.11.0". Versions before 0.6.0
 only have RTX mode, so turn it on before you go back. Set the denoiser back to **OpenImageDenoise** before you go to a
@@ -188,6 +189,8 @@ show those numbers: version 0.10.0 calls itself 11.0. In the git repository, eac
 
 ## What changed in version 1.0.0
 
+- The folders `oidn-2.4.1` and `oidn-2.5.1` stay in `Assets/BakeryVulkan/Files`, and OpenImageDenoise2 loads them from there. If an
+  older version put them into Bakery's folder, the tool moves them back once.
 - The label "OpenImageDenoise2 runs on" in the window is no longer cut off.
 - The settings "Graphics card" and "Log" are now called "Graphics card selection" and "Log verbosity".
 - **Test the denoisers** says what each denoiser can run on and what it really ran on, for example "OpenImageDenoise2 (GPU/CPU): Works on GPU".
@@ -284,8 +287,7 @@ can replace the DLL itself. The checksums detect damage, not deliberate tamperin
 ## Uninstall
 
 Set **Files in use** to the original files, then delete `Assets/BakeryVulkan`. If the original files are not saved, delete
-`Assets/BakeryVulkan`, and `nvcuda.dll` and the folders `oidn-2.4.1` and `oidn-2.5.1` in `Assets/Editor/x64/Bakery`. Then import the four
-files from Bakery's own package. You can also delete `%LOCALAPPDATA%\BakeryVulkan`.
+`Assets/BakeryVulkan` and `nvcuda.dll` in `Assets/Editor/x64/Bakery`. Then import the four files from Bakery's own package. You can also delete `%LOCALAPPDATA%\BakeryVulkan`.
 
 ## What was tested
 

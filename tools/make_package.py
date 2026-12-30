@@ -42,7 +42,7 @@ UNITY_ONLY = {OWN + p: OWN + p for p in ("Editor/BakeryVulkanFiles.cs", "Editor/
 SHIPPED = "tools/shipped.txt"
 OLD_FILES = OWN + "Files/old_files.txt"
 CHECK_LIST = OWN + "Files/files.txt"
-# The editor script moves these folders into Bakery's folder. Up to version 0.11.0 the package had them there.
+# The zip for installing by hand has these folders in Bakery's folder. Up to version 0.11.0 the package had them there too.
 MOVED = (OWN + "Files/oidn-", BAKERY + "oidn-")
 # for installing by hand, under Bakery's names
 ZIP_ONLY = {
