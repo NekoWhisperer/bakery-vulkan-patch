@@ -30,6 +30,7 @@ public static class BakeryVulkanFiles {
     static readonly string[] kFolders = {"oidn-2.5.1", "oidn-2.4.1"};
     static readonly Dictionary<string, State> known = new Dictionary<string, State>();
     static bool waiting;
+    static DateTime notBefore;
 
     static BakeryVulkanFiles() {
         CheckSoon();
@@ -148,14 +149,16 @@ public static class BakeryVulkanFiles {
     }
 
     static void WhenIdle() {
-        if (EditorApplication.isCompiling || EditorApplication.isUpdating || EditorApplication.isPlayingOrWillChangePlaymode || BakeryVulkanWindow.Baking()) {
+        if (EditorApplication.isCompiling || EditorApplication.isUpdating || EditorApplication.isPlayingOrWillChangePlaymode || BakeryVulkanWindow.Baking() || DateTime.UtcNow < notBefore) {
             return;
         }
         EditorApplication.update -= WhenIdle;
         waiting = false;
         string outdated = Outdated();
         if (outdated != null) {
-            UnityEngine.Debug.LogWarning("BakeryVulkan: " + outdated);
+            if (!Recompile()) {
+                UnityEngine.Debug.LogWarning("BakeryVulkan: " + outdated);
+            }
             return;
         }
         if (!Directory.Exists(BakeryFolder)) {
@@ -173,6 +176,26 @@ public static class BakeryVulkanFiles {
         } catch (Exception e) {
             UnityEngine.Debug.LogError("BakeryVulkan could not check Bakery's files: " + e.Message);
         }
+    }
+
+    // Sometimes Unity goes on with the old scripts after a package was imported. Asks once for each package, because it
+    // cannot help if another script has an error. Then the next check shows the warning.
+    static bool Recompile() {
+        const string key = "BakeryVulkan.recompiled";
+        string wanted = kToolVersion + " " + PackageVersion();
+        if (SessionState.GetString(key, "") == wanted) {
+            return false;
+        }
+        SessionState.SetString(key, wanted);
+        foreach (string name in new string[] {"BakeryVulkanFiles.cs", "BakeryVulkanWindow.cs"}) {
+            AssetDatabase.ImportAsset("Assets/BakeryVulkan/Editor/" + name, ImportAssetOptions.ForceUpdate);
+        }
+#if UNITY_2019_3_OR_NEWER
+        UnityEditor.Compilation.CompilationPipeline.RequestScriptCompilation();
+#endif
+        notBefore = DateTime.UtcNow.AddSeconds(5);      // Unity does not start at once
+        CheckSoon();
+        return true;
     }
 
     // ---- missing and damaged files
