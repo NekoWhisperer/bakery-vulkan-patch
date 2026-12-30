@@ -83,7 +83,8 @@ If Bakery says "This scene has RTX disabled", choose **Always enable**.
 **Bakery > Vulkan settings** (it can be under **Tools > Bakery**). It is locked while Bakery is baking. A change counts from the next bake on.
 
 - **Files in use:** BakeryVulkan, or the original files, which need an Nvidia card. All files change together, or none
-  if something goes wrong. With the original files, `nvcuda.dll` is removed, so that it cannot hide the one from Nvidia's driver. Only the contents change, so the asset IDs (GUIDs) stay the same. If a Bakery update or
+  if something goes wrong. With the original files, `nvcuda.dll` is removed, so that it cannot hide the one from Nvidia's driver,
+  and the folders `oidn-2.4.1` and `oidn-2.5.1` move from Bakery's folder to `Assets/BakeryVulkan/Files`. Only the contents of the four DLLs change, so the asset IDs (GUIDs) stay the same. If a Bakery update or
   import puts the original files back, the tool saves them and asks which ones to use.
 - **No saved originals?** That happens if version 0.7.0 or older was installed first, because it overwrote them. You only
   need them to go back to the original files. Import only `optix.6.0.0.dll`, `optix.1.dll`, `OIDN2.dll` and `cudart64_91.dll`
@@ -186,6 +187,8 @@ show those numbers: version 0.10.0 calls itself 11.0. In the git repository, eac
 ## What changed in version 1.0.0
 
 - The question about replacing files says so if the package is older than the installed files.
+- **Files in use** also adds and removes the folders `oidn-2.4.1` and `oidn-2.5.1`. With the original files, nothing of BakeryVulkan stays in
+  Bakery's folder.
 - `log.txt` no longer has the full path of the project in the one line that had it, so it does not show your Windows user name.
 - This file has a list of what does not work.
 - For developers: test builds and beta versions, see "Building it on GitHub".
@@ -270,9 +273,9 @@ can replace the DLL itself. The checksums detect damage, not deliberate tamperin
 
 ## Uninstall
 
-Set **Files in use** to the original files. If they are not saved, delete `Assets/BakeryVulkan/Editor` and `nvcuda.dll`, and import the four
-files from Bakery's own package. Then delete
-`Assets/BakeryVulkan` and the folders `oidn-2.4.1` and `oidn-2.5.1` in `Assets/Editor/x64/Bakery`. You can also delete `%LOCALAPPDATA%\BakeryVulkan`.
+Set **Files in use** to the original files, then delete `Assets/BakeryVulkan`. If the original files are not saved, delete
+`Assets/BakeryVulkan`, and `nvcuda.dll` and the folders `oidn-2.4.1` and `oidn-2.5.1` in `Assets/Editor/x64/Bakery`. Then import the four
+files from Bakery's own package. You can also delete `%LOCALAPPDATA%\BakeryVulkan`.
 
 ## What was tested
 

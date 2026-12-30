@@ -36,11 +36,13 @@ FILES = {
 for version in ("2.4.1", "2.5.1"):
     for part in ("OpenImageDenoise", "OpenImageDenoise_core", "OpenImageDenoise_device_cpu", "OpenImageDenoise_device_hip",
                  "OpenImageDenoise_device_cuda", "tbb12"):
-        FILES[BAKERY + "oidn-%s/%s.dll" % (version, part)] = "third_party/oidn-%s/%s.dll" % (version, part)
+        FILES[OWN + "Files/oidn-%s/%s.dll" % (version, part)] = "third_party/oidn-%s/%s.dll" % (version, part)
 # Unity puts these into Bakery's folder itself, after it has saved the original files
 UNITY_ONLY = {OWN + p: OWN + p for p in ("Editor/BakeryVulkanFiles.cs", "Editor/BakeryVulkanWindow.cs", "Files/optix.bytes", "Files/oidn2.bytes")}
 SHIPPED = "tools/shipped.txt"
 OLD_FILES = OWN + "Files/old_files.txt"
+# The editor script moves these folders into Bakery's folder. Up to version 0.11.0 the package had them there.
+MOVED = (OWN + "Files/oidn-", BAKERY + "oidn-")
 # for installing by hand, under Bakery's names
 ZIP_ONLY = {
     BAKERY + "optix.6.0.0.dll": OWN + "Files/optix.bytes",
@@ -127,6 +129,7 @@ def content(path):
 
 
 def guid_of(asset):
+    asset = asset.replace(*MOVED)
     return IDS.get(asset) or hashlib.md5(asset.encode()).hexdigest()
 
 
@@ -149,11 +152,13 @@ def old_files():
         if entry not in known and "-" not in version():
             print("warning: this version of %s is not in %s, so a later update could not delete it" % (entry[2], SHIPPED), file=sys.stderr)
     guids = {asset: guid for _, guid, asset in now}
+    guids.update({asset.replace(*MOVED): guid for asset, guid in guids.items()})
     for _, guid, asset in known:
         if guids.get(asset, guid) != guid:
             sys.exit("the GUID of %s has changed" % asset)
     text = "Files that only older versions had. The editor script deletes them if their SHA-256 matches.\n"
-    return (text + "".join("%s %s\n" % (sha, asset) for sha, _, asset in known if asset not in guids)).encode()
+    gone = {(sha, path) for sha, _, asset in known if asset not in guids for path in (asset, asset.replace(*MOVED))}
+    return (text + "".join("%s %s\n" % entry for entry in sorted(gone, key=lambda e: (e[1], e[0])))).encode()
 
 
 def record():
@@ -193,7 +198,7 @@ def unity_package(path):
 
 def plain_zip(path):
     with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as z:
-        for name, own in sorted({**{k.replace(OWN, ""): v for k, v in FILES.items()}, **ZIP_ONLY}.items()):
+        for name, own in sorted({**{k.replace(*MOVED).replace(OWN, ""): v for k, v in FILES.items()}, **ZIP_ONLY}.items()):
             info = zipfile.ZipInfo(name, (2026, 1, 1, 0, 0, 0))
             info.compress_type = zipfile.ZIP_DEFLATED
             info.external_attr = 0o644 << 16
