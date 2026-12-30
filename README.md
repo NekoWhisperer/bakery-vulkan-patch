@@ -89,11 +89,11 @@ If Bakery says "This scene has RTX disabled", choose **Always enable**.
 - **No saved originals?** That happens if version 0.7.0 or older was installed first, because it overwrote them. You only
   need them to go back to the original files. Import only `optix.6.0.0.dll`, `optix.1.dll`, `OIDN2.dll` and `cudart64_91.dll`
   from Bakery's own package. The tool saves them and asks which files to use.
-- **Graphics card:** Automatic uses the fastest card. With several cards, a speed test of about a second per card runs
+- **Graphics card selection:** Automatic uses the fastest card. With several cards, a speed test of about a second per card runs
   once, and again after a driver update. A card that fails the test is not used automatically. If a card that you chose is
   missing, the choice is automatic, and the log says so.
 - **OpenImageDenoise2 runs on:** the GPU, or always the CPU.
-- **Log:** errors only, or everything. Choose "Everything" before you send a log about speed.
+- **Log verbosity:** errors only, or everything. Choose "Everything" before you send a log about speed.
 
 The settings are in `%LOCALAPPDATA%\BakeryVulkan\settings.txt` and count for every project. "Files in use" is different: it
 is stored per project.
@@ -110,7 +110,7 @@ is stored per project.
 
 - **OpenImageDenoise2** is meant to run on the AMD GPU (RX 6000 or newer). The driver must bring AMD's HIP runtime:
   `C:\Windows\System32\amdhip64_7.dll` or `amdhip64_6.dll`. If the GPU cannot be used or fails, it continues on the CPU.
-  An error in `log.txt` says so. With the log set to "Everything", it also says `Denoiser: runs on AMD GPU "..."`.
+  An error in `log.txt` says so. With **Log verbosity** set to "Everything", it also says `Denoiser: runs on AMD GPU "..."`.
 - **OpenImageDenoise** is Bakery's own older version (1.2.0). It always runs on the CPU, and this package does not change it.
 - To choose one: the **Denoiser** setting in Bakery's Render Lightmap window. It is stored per scene.
 - On a PC with an Nvidia card, the OptiX denoisers need the original files. The OptiX 7 denoiser needs only `cudart64_91.dll` of them.
@@ -171,12 +171,12 @@ Bakery's **GPU priority** slider decides how much the bake gives way to the rest
 you don't. "Very high" can make the PC stutter. "Very low" also cuts lightmaps into 32x32 pixel tiles, which can
 make the bake much slower. The setting applies from the next time you click Render.
 
-With the log set to "Everything", `log.txt` has one line for each step with its duration, the priority, and the longest piece of GPU work.
+With **Log verbosity** set to "Everything", `log.txt` has one line for each step with its duration, the priority, and the longest piece of GPU work.
 
 ## Going back to an earlier version
 
 Delete the folder `Assets/BakeryVulkan/Editor`, or this version offers to replace the older one again. Close Unity and
-open it again, then import the package of the earlier version. With the log set to "Everything", it shows which version ran, for example
+open it again, then import the package of the earlier version. With **Log verbosity** set to "Everything", it shows which version ran, for example
 "BakeryVulkan 0.11.0". Versions before 0.6.0
 only have RTX mode, so turn it on before you go back. Set the denoiser back to **OpenImageDenoise** before you go to a
 version before 0.7.0.
@@ -187,6 +187,7 @@ show those numbers: version 0.10.0 calls itself 11.0. In the git repository, eac
 ## What changed in version 1.0.0
 
 - The label "OpenImageDenoise2 runs on" in the window is no longer cut off.
+- The settings "Graphics card" and "Log" are now called "Graphics card selection" and "Log verbosity".
 
 ## What changed in version 0.11.1
 

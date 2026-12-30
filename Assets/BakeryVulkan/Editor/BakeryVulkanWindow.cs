@@ -289,7 +289,7 @@ public class BakeryVulkanWindow : EditorWindow {
         if (File.Exists(log)) {
             EditorUtility.RevealInFinder(log);
         } else {
-            // With the log set to "Errors only" there is no file until something fails.
+            // With the log verbosity set to "Errors only" there is no file until something fails.
             EditorUtility.OpenWithDefaultApp(folder);
         }
     }
@@ -323,7 +323,7 @@ public class BakeryVulkanWindow : EditorWindow {
         EditorGUI.BeginChangeCheck();
         CardPopup();
         cpuDenoiser = EditorGUILayout.Popup(kDenoiserLabel, cpuDenoiser ? 1 : 0, kDenoiserModes) == 1;
-        debugLog = EditorGUILayout.Popup("Log", debugLog ? 1 : 0, kLogModes) == 1;
+        debugLog = EditorGUILayout.Popup("Log verbosity", debugLog ? 1 : 0, kLogModes) == 1;
         if (EditorGUI.EndChangeCheck()) {
             Save();
         }
@@ -397,7 +397,7 @@ public class BakeryVulkanWindow : EditorWindow {
             ids.Add(gpu);
             now = ids.Count - 1;
         }
-        int next = EditorGUILayout.Popup("Graphics card", now, names.ToArray());
+        int next = EditorGUILayout.Popup("Graphics card selection", now, names.ToArray());
         if (next != now) {
             gpu = ids[next];
             Card c = cards.Find(delegate(Card x) { return x.id == gpu; });
