@@ -179,8 +179,8 @@ public class BakeryVulkanWindow : EditorWindow {
 
     // Bakery's detection only says "no" if a denoiser fails. This runs the same test on a copy of the image, and says why.
     static string TestDenoiser(string exe) {
-        // Unity ignores files whose name ends with "~". A relative path works with every user and folder name.
-        const string copy = "hwtestdata/BakeryVulkan-test.lz4~";
+        // Unity ignores files whose name starts with a dot. A relative path works with every user and folder name.
+        const string copy = "hwtestdata/.BakeryVulkan-test.lz4";
         string folder = Path.GetFullPath(BakeryVulkanFiles.BakeryFolder), image = Path.Combine(folder, copy);
         string source = Path.Combine(folder, "hwtestdata/image.lz4");
         if (!File.Exists(source)) {

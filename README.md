@@ -152,6 +152,7 @@ In the git repository, the tags `v0.1.0` to `v0.10.0` are these versions.
 
 - `nvcuda.dll` could be left out if the tool of version 0.8.0 was still loaded while version 0.9.0 was imported. The tool now adds a missing
   `nvcuda.dll` without a question, and the window says so if it is not there.
+- After "Keep version 0.8.0" or closing that question, a newer package did not ask again. Now each new version asks once.
 - The window has a button that puts all files in place again. It does not need the saved originals.
 - The window has a button **Test the denoisers**, which says why a denoiser does not work. Bakery's detection only says "no".
 

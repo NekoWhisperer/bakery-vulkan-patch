@@ -47,7 +47,7 @@ public static class BakeryVulkanFiles {
         get { return Path.Combine(OriginalsFolder, "choice.txt"); }
     }
 
-    // "vulkan", "nvidia", "keep <version>" (the user does not want to replace that version), or empty
+    // "vulkan", "nvidia", "keep <version>, not <version>" (the user does not want to replace the first with the second), or empty
     static string Choice {
         get { return File.Exists(ChoiceFile) ? File.ReadAllText(ChoiceFile).Trim() : ""; }
         set {
@@ -213,6 +213,9 @@ public static class BakeryVulkanFiles {
         State[] now = Installed();
         string choice = Choice;
         bool bakerysOwn = Array.Exists(kNames, delegate(string n) { return n != kDriver && Look(Path.Combine(BakeryFolder, n)).kind == Kind.Original; });
+        if (!bakerysOwn && choice == "nvidia") {
+            choice = "vulkan";      // the files were replaced in another way since
+        }
         if (bakerysOwn && choice != "nvidia") {
             string text = choice == "" ? "Bakery uses its original files now. They only work with an Nvidia card.\n\nUse BakeryVulkan instead? It works with AMD, Intel and Nvidia cards that have hardware ray tracing."
                                        : "Bakery's original files are back, probably from an update or an import. They only work with an Nvidia card.\n\nSwitch to BakeryVulkan again?";
@@ -244,14 +247,14 @@ public static class BakeryVulkanFiles {
                 old = now[i].kind == Kind.Ours ? now[i].version : old ?? "unknown";
             }
         }
-        if (old == null || choice == "keep " + old) {
+        string next = PackageVersion(), keep = "keep " + old + ", not " + next;
+        if (old == null || choice == keep) {
             return;
         }
-        string next = PackageVersion();
         if (EditorUtility.DisplayDialog("BakeryVulkan", "Bakery's folder has files of BakeryVulkan version " + old + ". This package brings version " + next + ".\n\nReplace them?", "Use version " + next, "Keep version " + old)) {
             Report(Use(true));
         } else {
-            Choice = "keep " + old;
+            Choice = keep;
         }
     }
 
