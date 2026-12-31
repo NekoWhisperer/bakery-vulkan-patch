@@ -38,7 +38,8 @@ for version in ("2.4.1", "2.5.1"):
                  "OpenImageDenoise_device_cuda", "tbb12"):
         FILES[OWN + "Files/oidn-%s/%s.dll" % (version, part)] = "third_party/oidn-%s/%s.dll" % (version, part)
 # Unity puts these into Bakery's folder itself, after it has saved the original files
-UNITY_ONLY = {OWN + p: OWN + p for p in ("Editor/BakeryVulkanFiles.cs", "Editor/BakeryVulkanWindow.cs", "Files/optix.bytes", "Files/oidn2.bytes")}
+UNITY_ONLY = {OWN + p: OWN + p for p in ("Editor/BakeryVulkanFiles.cs", "Editor/BakeryVulkanWindow.cs", "Editor/BakeryVulkan.Editor.asmdef",
+                                      "Files/optix.bytes", "Files/oidn2.bytes")}
 SHIPPED = "tools/shipped.txt"
 OLD_FILES = OWN + "Files/old_files.txt"
 CHECK_LIST = OWN + "Files/files.txt"
@@ -61,6 +62,7 @@ IDS = {
 }
 
 END = "  userData: \n  assetBundleName: \n  assetBundleVariant: \n"
+ASMDEF_META = "AssemblyDefinitionImporter:\n  externalObjects: {}\n" + END
 TEXT_META = "TextScriptImporter:\n  externalObjects: {}\n" + END
 FOLDER_META = "folderAsset: yes\nDefaultImporter:\n  externalObjects: {}\n" + END
 SCRIPT_META = """MonoImporter:
@@ -200,7 +202,7 @@ def unity_package(path):
 
         for asset, own in [(OWN[:-1], None)] + sorted({**FILES, **UNITY_ONLY, OLD_FILES: OLD_FILES, CHECK_LIST: CHECK_LIST}.items()):
             guid = guid_of(asset)
-            meta = FOLDER_META if own is None else SCRIPT_META if asset.endswith(".cs") else PLUGIN_OFF_META if asset.endswith(".dll") else TEXT_META
+            meta = FOLDER_META if own is None else SCRIPT_META if asset.endswith(".cs") else PLUGIN_OFF_META if asset.endswith(".dll") else ASMDEF_META if asset.endswith(".asmdef") else TEXT_META
             put(header(guid, 0, b"5", 0o755))
             if own:
                 member(guid + "/asset", made.get(asset) or content(own))

@@ -51,7 +51,7 @@ Not tested yet, so it may or may not work:
 - Intel Arc and Nvidia RTX cards.
 - Subsurface scattering, baked LODs and network baking.
 - Directional, RNM, SH and L2 lightmaps bake without errors, but most of their values were not checked.
-- On a real AMD card: Terrain optimization, OpenImageDenoise2 running on the card, the speed test of the cards, and Bakery Real-Time Preview.
+- On a real AMD card: Terrain optimization, the speed test of the cards, and Bakery Real-Time Preview.
 
 ## Install
 
@@ -198,6 +198,8 @@ show those numbers: version 0.10.0 calls itself 11.0. In the git repository, eac
 - Importing an older package asks whether to roll back.
 - Unity went on with the old scripts of this tool after an import, because the files of all packages had the same date. Now they have the date of
   the commit.
+- The scripts of this tool are an assembly of their own (`BakeryVulkan.Editor.asmdef`), so Unity does not compile your other editor scripts again when
+  only this tool changes.
 - An open settings window shows the new version right after an update.
 - If Unity still runs the old scripts of this tool after an import, the tool asks Unity once to compile them again.
 - The question about replacing files also says so if a test build is older than the installed one. Test builds have a number for that.
@@ -304,9 +306,12 @@ Set **Files in use** to the original files, then delete `Assets/BakeryVulkan`. I
 Bakery's own unmodified lightmapper was run with this library on a software Vulkan device, because
 no AMD card was available. NekoWhisperer confirmed an earlier version on an RX 6700 XT, and
 reports that version 0.3.0 stopped the stutter there, and that version 0.5.0 cut a bake with a 34 million triangle terrain from 24 to 17
-minutes. No result from a real AMD GPU is known yet for Terrain optimization (version 0.6.0), OpenImageDenoise2 (version 0.7.0), the speed test (version 0.8.0) and the preview (version 0.9.0).
+minutes. With test builds of version 1.0.0, NekoWhisperer reports that OpenImageDenoise2 runs on the RX 6700 XT, and saw no
+problem with the brightness of a scene compared with a bake on an Nvidia card. That was a comparison by eye, with 111 texels per unit on Nvidia and 1 on
+the RX 6700 XT, not a measurement of the lightmaps. No result from a real AMD GPU is known yet for Terrain optimization (version 0.6.0), the speed test
+(version 0.8.0) and the preview (version 0.9.0).
 
-- In RTX mode, version 0.11.0 gives byte-identical files to the earlier versions in 23 test passes (33 files), also when the memory that
+- In RTX mode, version 1.0.0 gives byte-identical files to the earlier versions in 23 test passes (33 files). So did version 0.11.0, also when the memory that
   Bakery fills starts with garbage. It also passed with every allocation of the DLL guarded against
   overruns and use after free.
 - In non-RTX mode, 22 light and mixing passes match RTX mode. On a test terrain, sun, sky, AO, bounce light and
@@ -318,7 +323,8 @@ minutes. No result from a real AMD GPU is known yet for Terrain optimization (ve
 - Bakery 1.987.1: its RTX lightmapper and its programs for light are the same files as in 1.97. The other lightmapper, both denoisers, the
   preview and the steps of "Detect optimal settings" were run with it. OpenImageDenoise2 gives the same files as with 1.97.
 - The choice of the card was tested with two software devices, also with one that fails.
-- The window and the switching of files were tested outside Unity with stand-ins for Unity's functions, not yet inside Unity.
+- The window and the switching of files were tested outside Unity with stand-ins for Unity's functions. NekoWhisperer tested updates, the
+  settings window and the denoiser test inside Unity.
 - `tests/native` runs the DLL's code under AddressSanitizer, and makes Vulkan calls and allocations fail one at a time.
 - A terrain of 24.5 million triangles bakes with a simulated limit of 2 GB for one block. Version 0.2.0 fails there.
 
