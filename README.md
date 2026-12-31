@@ -198,6 +198,7 @@ show those numbers: version 0.10.0 calls itself 11.0. In the git repository, eac
 - Importing an older package asks whether to roll back.
 - Unity went on with the old scripts of this tool after an import, because the files of all packages had the same date. Now they have the date of
   the commit.
+- An open settings window shows the new version right after an update.
 - If Unity still runs the old scripts of this tool after an import, the tool asks Unity once to compile them again.
 - The question about replacing files also says so if a test build is older than the installed one. Test builds have a number for that.
 - The label "OpenImageDenoise2 runs on" in the window is no longer cut off.

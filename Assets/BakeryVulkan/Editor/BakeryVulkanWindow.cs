@@ -82,6 +82,14 @@ public class BakeryVulkanWindow : EditorWindow {
         Reload();
     }
 
+    // An open window has read the versions before the check after an import has replaced the files.
+    public static void ReloadOpen() {
+        foreach (BakeryVulkanWindow w in Resources.FindObjectsOfTypeAll<BakeryVulkanWindow>()) {
+            w.Reload();
+            w.Repaint();
+        }
+    }
+
     void OnDisable() {
         EditorApplication.update -= WaitForTest;
         if (test != null) {

@@ -177,6 +177,8 @@ public static class BakeryVulkanFiles {
             RemoveOld();
         } catch (Exception e) {
             UnityEngine.Debug.LogError("BakeryVulkan could not check Bakery's files: " + e.Message);
+        } finally {
+            BakeryVulkanWindow.ReloadOpen();
         }
     }
 
