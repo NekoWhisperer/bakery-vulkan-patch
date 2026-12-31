@@ -21,6 +21,7 @@ OWN = "Assets/BakeryVulkan/"
 BAKERY = "Assets/Editor/x64/Bakery/"
 FILES = {
     OWN + "README.md": "README.md",
+    OWN + "CHANGELOG.md": "CHANGELOG.md",
     OWN + "LICENSE.txt": "LICENSE",
     OWN + "NOTICE.txt": "NOTICE",
     OWN + "LICENSE-glslang.txt": "licenses/glslang.txt",
