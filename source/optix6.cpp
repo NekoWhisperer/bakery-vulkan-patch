@@ -172,11 +172,14 @@ struct AccelStruct {
     VkDeviceAddress addr = 0;
 };
 
+static const uint32_t kPushBytes = 44;
+
 struct Pipeline {
     LinkOutput link;
     VkPipeline pipe = VK_NULL_HANDLE;
     double msPerPixel = 0;          // measured cost, used to size dispatches
-    double maxPixels = 256;       // most pixels in the next submission
+    double maxPixels = 256;         // most pixels in the next submission
+    double msPerSample = 0;         // of one pixel, for programs that can stop between samples
 };
 
 // Drivers limit the size of a single memory block, so a large mesh becomes several structures.
@@ -216,13 +219,13 @@ struct Ctx : Obj {
     std::map<std::string, std::unique_ptr<Pipeline>> pipelines;
     std::map<Group*, Scene> scenes;
     std::string error;
-    GpuBuffer sink, varBuf, idBuf, texInfo;
+    GpuBuffer sink, varBuf, idBuf, texInfo, pauseState, pauseCount;
     VkDescriptorSetLayout setLayout = VK_NULL_HANDLE;
     VkPipelineLayout pipeLayout = VK_NULL_HANDLE;
     VkDescriptorPool descPool = VK_NULL_HANDLE;
     VkDescriptorSet set = VK_NULL_HANDLE;
     uint32_t descTex = 0;
-    uint64_t launches = 0;
+    uint64_t launches = 0, paused = 0;
     uint32_t partSize = 500000;     // triangles in one ray tracing structure
     bool boxesOnly = false;         // never use the triangle hardware for meshes with their own intersection program
     size_t directSize = 1 << 20;    // buffers from this size on are mapped in memory that the GPU can access
@@ -328,6 +331,8 @@ struct Ctx : Obj {
         gpu.destroy(varBuf);
         gpu.destroy(idBuf);
         gpu.destroy(texInfo);
+        gpu.destroy(pauseState);
+        gpu.destroy(pauseCount);
     }
 
     // ---- buffers
@@ -575,7 +580,7 @@ struct Ctx : Obj {
         li.bindingCount = 5;
         li.pBindings = b;
         vkMake(vkCreateDescriptorSetLayout, gpu.dev, li, setLayout, "vkCreateDescriptorSetLayout");
-        VkPushConstantRange pr{VK_SHADER_STAGE_COMPUTE_BIT, 0, 20};
+        VkPushConstantRange pr{VK_SHADER_STAGE_COMPUTE_BIT, 0, kPushBytes};
         VkPipelineLayoutCreateInfo pl{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
         pl.setLayoutCount = 1;
         pl.pSetLayouts = &setLayout;
@@ -1206,53 +1211,140 @@ struct Ctx : Obj {
         p->msPerPixel = per > p->msPerPixel ? per : p->msPerPixel * 0.5 + per * 0.5;
     }
 
-    void dispatchPieces(Pipeline* p, uint32_t w, uint32_t h, uint32_t extra) {
-        // The desktop and other programs only get the GPU between submissions, and Windows resets the driver when one
-        // runs for about two seconds. So launches are cut into tiles of a length that
-        // depends on Bakery's priority setting, sized by the measured speed.
-        const double kTarget = priority.pieceMs;
-        std::deque<int> flying;
-        uint32_t x = 0, y = 0, rowH = 0;
-        uint64_t total = (uint64_t)w * h;
-        while (total && y < h) {
-            double budget = p->msPerPixel > 0 ? kTarget / p->msPerPixel : 256;
-            budget = std::max(std::min(budget, p->maxPixels), 64.0);
-            uint32_t tw, th;
-            if (x == 0) {
-                if (budget >= w) {
-                    rowH = (uint32_t)std::min<double>(h - y, std::max(8.0, std::min(budget / w, 1e9)));
-                } else {
-                    rowH = 8;
-                    for (uint32_t s = 16; (double)s * s <= budget; s *= 2) {
-                        rowH = s;
-                    }
-                }
-                rowH = std::min(((rowH + 7) / 8) * 8, 65528u);
-            }
-            th = rowH;
-            tw = (uint32_t)std::min<double>(w - x, std::max(8.0, budget / th));
-            tw = std::min(((tw + 7) / 8) * 8, 65528u);
-            uint32_t pc[5] = {x, y, w, h, extra};
-            VkCommandBuffer cmd = gpu.begin();
-            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p->pipe);
-            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeLayout, 0, 1, &set, 0, nullptr);
-            vkCmdPushConstants(cmd, pipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 20, pc);
-            vkCmdDispatch(cmd, tw / 8, th / 8, 1);
-            flying.push_back(gpu.current);
-            gpu.slots[gpu.current].pixels = (double)std::min(tw, w - x) * std::min(th, h - y);
-            gpu.send();
-            if (flying.size() >= (size_t)priority.inFlight) {
-                measure(p, flying.front());
-                flying.pop_front();
-            }
+    // Cuts a launch into tiles of about the given number of pixels, row by row.
+    struct Tiles {
+        uint32_t w, h, x = 0, y = 0, rowH = 0, tw = 0;
+
+        bool next(double pixels) {
             x += tw;
             if (x >= w) {
                 x = 0;
                 y += rowH;
             }
+            if (!w || y >= h) {
+                return false;
+            }
+            if (x == 0) {
+                if (pixels >= w) {
+                    rowH = (uint32_t)std::min<double>(h - y, std::max(8.0, std::min(pixels / w, 1e9)));
+                } else {
+                    rowH = 8;
+                    for (uint32_t s = 16; (double)s * s <= pixels; s *= 2) {
+                        rowH = s;
+                    }
+                }
+                rowH = std::min(((rowH + 7) / 8) * 8, 65528u);
+            }
+            tw = (uint32_t)std::min<double>(w - x, std::max(8.0, pixels / rowH));
+            tw = std::min(((tw + 7) / 8) * 8, 65528u);
+            return true;
+        }
+
+        double pixels() const {
+            return (double)std::min(tw, w - x) * std::min(rowH, h - y);
+        }
+    };
+
+    // must match PC in ptx.cpp
+    struct Push {
+        uint32_t origin[2], dim[2], extra, more;
+        uint64_t state;
+        uint32_t samples, stride, rows;
+    };
+
+    void record(VkCommandBuffer cmd, Pipeline* p, const Tiles& t, const Push& pc) {
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p->pipe);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeLayout, 0, 1, &set, 0, nullptr);
+        vkCmdPushConstants(cmd, pipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, kPushBytes, &pc);
+        vkCmdDispatch(cmd, t.tw / 8, t.rowH / 8, 1);
+    }
+
+    // The desktop and other programs only get the GPU between submissions, and Windows resets the driver when one
+    // runs for about two seconds. So launches are cut into pieces of a length that depends on Bakery's priority
+    // setting, sized by the measured speed.
+    void dispatchPieces(Pipeline* p, uint32_t w, uint32_t h, uint32_t extra) {
+        if (p->link.stateWords) {
+            dispatchSamples(p, w, h);
+            return;
+        }
+        std::deque<int> flying;
+        Tiles t{w, h};
+        while (t.next(std::max(std::min(p->msPerPixel > 0 ? priority.pieceMs / p->msPerPixel : 256, p->maxPixels), 64.0))) {
+            Push pc{{t.x, t.y}, {w, h}, extra};
+            record(gpu.begin(), p, t, pc);
+            flying.push_back(gpu.current);
+            gpu.slots[gpu.current].pixels = t.pixels();
+            gpu.send();
+            if (flying.size() >= (size_t)priority.inFlight) {
+                measure(p, flying.front());
+                flying.pop_front();
+            }
         }
         for (int slot : flying) {
             measure(p, slot);
+        }
+    }
+
+    // For programs that can stop between two samples: a piece is a few samples of many pixels. A GPU works on tens of
+    // thousands of pixels at a time and is mostly idle with fewer, while the time of a single pixel stays the same.
+    void dispatchSamples(Pipeline* p, uint32_t w, uint32_t h) {
+        const double kMost = 512 * 512, kLeast = 16384;
+        if (!pauseCount.buf) {
+            pauseCount = gpu.createBuffer(Gpu::kSlots * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT, Gpu::Readback);
+        }
+        paused++;
+        Tiles t{w, h};
+        while (t.next(std::max(std::min(p->msPerSample > 0 ? priority.pieceMs / p->msPerSample : 65536, kMost), kLeast))) {
+            VkDeviceSize need = 4 * (kStateHeaderWords + (VkDeviceSize)p->link.stateWords * t.tw * t.rowH);
+            if (pauseState.size < need) {
+                gpu.destroy(pauseState);
+                pauseState = gpu.createBuffer(need, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, Gpu::Local);
+            }
+            std::deque<int> flying;
+            double active = t.pixels(), samples = 1;
+            bool more = false;
+            // the number of pixels that are not finished after the oldest piece
+            auto finish = [&]() {
+                int slot = flying.front();
+                flying.pop_front();
+                double done = gpu.slots[slot].samples, ms = std::max(gpu.wait(slot) - 0.2, 0.001), before = active;
+                active = ((const uint32_t*)pauseCount.mapped)[slot];
+                if (before == 0) {
+                    return;                             // a piece without work
+                }
+                // pixels that finished took fewer samples than the others, so in the last piece this is a lower limit
+                double per = ms / ((active > 0 ? active : before) * done);
+                if (per > p->msPerSample) {
+                    p->msPerSample = per;
+                } else if (active > 0) {
+                    p->msPerSample = p->msPerSample * 0.5 + per * 0.5;
+                }
+                samples = std::min(samples * 8, 1e6);
+            };
+            while (active > 0) {
+                double fit = p->msPerSample > 0 ? priority.pieceMs / (p->msPerSample * active) : 1;
+                Push pc{{t.x, t.y}, {w, h}, 0, more, pauseState.addr, (uint32_t)std::max(std::min(fit, samples), 1.0), t.tw, t.rowH};
+                more = true;
+                VkCommandBuffer cmd = gpu.begin();
+                VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT};
+                vkCmdFillBuffer(cmd, pauseState.buf, 0, 4, 0);
+                vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
+                record(cmd, p, t, pc);
+                mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+                mb.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+                vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
+                VkBufferCopy c{0, (VkDeviceSize)gpu.current * 4, 4};
+                vkCmdCopyBuffer(cmd, pauseState.buf, pauseCount.buf, 1, &c);
+                flying.push_back(gpu.current);
+                gpu.slots[gpu.current].samples = pc.samples;
+                gpu.send();
+                if (flying.size() >= (size_t)priority.inFlight) {
+                    finish();
+                }
+            }
+            while (!flying.empty()) {
+                finish();
+            }
         }
     }
 
@@ -1605,8 +1697,8 @@ API rtContextDestroy(Ctx* c) {
     TR("rtContextDestroy after %llu launches", (unsigned long long)c->launches);
     bool used = c->launches;
     if (used) {
-        logf("%.2f s: %llu launches, %.2f s of GPU work in %llu submissions (longest %.0f ms, %s priority%s), including the scene; %.2f s for the scene and %.2f s for copying buffers; %.2f s preparing shaders", (::nowMs() - c->startMs) / 1000,
-             (unsigned long long)c->launches, c->gpu.gpuMs / 1000, (unsigned long long)c->gpu.submissions, c->gpu.longestMs, c->priority.name, c->gpu.lowPriority ? ", desktop first" : "", c->sceneMs / 1000, c->uploadMs / 1000, c->shaderMs / 1000);
+        logf("%.2f s: %llu launches (%llu a few samples at a time), %.2f s of GPU work in %llu submissions (longest %.0f ms, %s priority%s), including the scene; %.2f s for the scene and %.2f s for copying buffers; %.2f s preparing shaders", (::nowMs() - c->startMs) / 1000,
+             (unsigned long long)c->launches, (unsigned long long)c->paused, c->gpu.gpuMs / 1000, (unsigned long long)c->gpu.submissions, c->gpu.longestMs, c->priority.name, c->gpu.lowPriority ? ", desktop first" : "", c->sceneMs / 1000, c->uploadMs / 1000, c->shaderMs / 1000);
     }
     double t0 = nowMs();
     delete c;

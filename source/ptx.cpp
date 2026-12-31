@@ -773,6 +773,7 @@ struct FnContext {
     string rq;                      // ray query variable, for intersection programs
     std::function<string(int rayType)> traceFn;     // returns the name of the trace function
     int rayTypes = 1;
+    bool pausable = false;          // ray generation programs, see Translator::pausePoint
 };
 
 struct Translator {
@@ -784,6 +785,8 @@ struct Translator {
     std::map<int, int> regions;                 // start -> bytes
     std::set<string> regsUsed;
     std::map<string, uint32_t> slotWord;
+    bool writesMemory = false;                  // stores to buffers
+    uint32_t stateWords = 0;                    // see pausePoint
 
     Translator(const ProgramInfo& p, const FnContext& c) : pi(p), e(*p.entry), cx(c) {
         for (auto& s : p.slots) {
@@ -1178,6 +1181,7 @@ struct Translator {
                 }
                 continue;
             }
+            writesMemory = true;
             string ad = regName(base) + (at ? (at > 0 ? "+" + itos(at) + "ul" : "-" + itos(-at) + "ul") : "");
             if (sz == 4) {
                 o += "M32(" + ad + ").v=" + rd(src[i], 'r') + ";";
@@ -1590,10 +1594,188 @@ struct Translator {
         return "";
     }
 
+    // registers in an operand such as %r1, [%rd2+4], {%f1,%f2} or %p1|%p2
+    static void registers(const string& a, std::set<string>& out) {
+        for (size_t i = a.find('%'); i != string::npos; i = a.find('%', i + 1)) {
+            size_t n = i + 1;
+            while (n < a.size() && (isalnum((unsigned char)a[n]) || a[n] == '_')) {
+                n++;
+            }
+            out.insert(a.substr(i, n - i));
+        }
+    }
+
+    // A launch with many samples per pixel can take longer than one piece of GPU work may last. Fewer pixels at a time
+    // do not help: one pixel takes as long as thousands side by side. So the program can stop between two samples. It
+    // then stores what it needs to go on, and the next dispatch starts it again: everything before the loop runs once
+    // more with the same result, and at the loop the stored values replace those of the first sample.
+    void pausePoint(const Structurizer& st, const Vec<char>& writes, Vec<string>& code) {
+        size_t n = e.blocks.size();
+        auto reach = [&](int from, int without, bool back) {
+            Vec<char> seen(n, 0);
+            Vec<int> todo;
+            todo.push_back(from);
+            while (!todo.empty()) {
+                int x = todo.back();
+                todo.pop_back();
+                for (int y : back ? st.pred[x] : st.succ[x]) {
+                    if (!seen[y] && y != without) {
+                        seen[y] = 1;
+                        todo.push_back(y);
+                    }
+                }
+            }
+            return seen;                                // without the start, unless a loop leads back to it
+        };
+        // the innermost loop that contains every trace that is in a loop
+        Vec<int> traces;
+        for (size_t i = 0; i < n; i++) {
+            for (auto& s : e.blocks[i].code) {
+                for (auto& a : s.args) {
+                    if (a == "_rt_trace_64" && st.rpoNum[i] >= 0 && reach((int)i, -1, false)[i]) {
+                        traces.push_back((int)i);
+                    }
+                }
+            }
+        }
+        if (traces.empty()) {
+            return;
+        }
+        int head = -1;
+        for (int h : st.rpo) {
+            if (!st.isHeader[h]) {
+                continue;
+            }
+            // the loop: blocks that lead to a jump back to its start without passing the start
+            Vec<char> in(n, 0);
+            in[h] = 1;
+            for (int q : st.pred[h]) {
+                if (q != h && st.dominates(h, q)) {
+                    Vec<char> r = reach(q, h, true);
+                    in[q] = 1;
+                    for (size_t i = 0; i < n; i++) {
+                        in[i] |= r[i];
+                    }
+                }
+            }
+            bool all = true;
+            for (int t : traces) {
+                all = all && in[t];
+            }
+            if (all) {
+                head = h;                               // inner loops come later in this order
+            }
+        }
+        if (head < 0) {
+            return;
+        }
+        Vec<char> after = reach(head, -1, false), before = reach(head, -1, true), first = reach(0, head, false);
+        first[0] = 1;
+        for (size_t i = 0; i < n; i++) {
+            if (writes[i] && before[i] && (after[i] || first[i])) {
+                return;                                 // would be written twice, or be read by other pixels
+            }
+        }
+        // values that are read after the start of the loop before they are set again
+        Vec<std::set<string>> use(n), def(n), live(n);
+        std::set<string> changed;
+        for (size_t i = 0; i < n; i++) {
+            const BasicBlock& b = e.blocks[i];
+            auto read = [&](const string& a) {
+                std::set<string> r;
+                registers(a, r);
+                for (auto& x : r) {
+                    if (!def[i].count(x)) {
+                        use[i].insert(x);
+                    }
+                }
+            };
+            for (auto& s : b.code) {
+                bool store = startsWith(s.op, "st."), call = startsWith(s.op, "call");
+                bool result = !s.args.empty() && !store && (!call || s.args[0][0] == '(');
+                read(s.guard);
+                for (size_t k = result ? 1 : 0; k < s.args.size(); k++) {
+                    read(s.args[k]);
+                }
+                if (result) {
+                    std::set<string> r;
+                    registers(s.args[0], r);
+                    for (auto& x : r) {
+                        if (s.guard.empty()) {
+                            def[i].insert(x);
+                        } else if (!def[i].count(x)) {
+                            use[i].insert(x);           // keeps its old value if the guard is false
+                        }
+                        if (before[i] && after[i]) {
+                            changed.insert(x);
+                        }
+                    }
+                }
+            }
+            read(b.cond);
+        }
+        for (bool more = true; more;) {
+            more = false;
+            for (size_t k = st.rpo.size(); k-- > 0;) {
+                int i = st.rpo[k];
+                size_t old = live[i].size();
+                live[i].insert(use[i].begin(), use[i].end());
+                for (int y : st.succ[i]) {
+                    for (auto& x : live[y]) {
+                        if (!def[i].count(x)) {
+                            live[i].insert(x);
+                        }
+                    }
+                }
+                more |= live[i].size() != old;
+            }
+        }
+        string save, load;
+        uint32_t w = 1;                                 // word 0 tells whether the pixel is finished
+        for (auto& r : live[head]) {
+            if (!changed.count(r) || !regsUsed.count(r)) {
+                continue;
+            }
+            string v = "R" + r.substr(1), at = "STATE(" + itos(w) + "u)";
+            switch (regClass(r)) {
+            case 'f':
+                save += at + "=floatBitsToUint(" + v + ");";
+                load += v + "=uintBitsToFloat(" + at + ");";
+                break;
+            case 'p':
+                save += at + "=" + v + "?1u:0u;";
+                load += v + "=" + at + "!=0u;";
+                break;
+            case 'd': {
+                string hi = "STATE(" + itos(++w) + "u)";
+                save += at + "=uint(" + v + ");" + hi + "=uint(" + v + ">>32);";
+                load += v + "=packUint2x32(uvec2(" + at + "," + hi + "));";
+                break;
+            }
+            default:
+                save += at + "=" + v + ";";
+                load += v + "=" + at + ";";
+            }
+            w++;
+        }
+        for (auto& r : regions) {
+            for (int i = 0; i < (r.second + 3) / 4; i++) {
+                string v = region(r.first) + "[" + itos(i) + "]", at = "STATE(" + itos(w++) + "u)";
+                save += at + "=" + v + ";";
+                load += v + "=" + at + ";";
+            }
+        }
+        code[head] = "if(resume){resume=false;" + load + "}else if(samplesLeft==0u){" + save + "paused=true;return;}\nsamplesLeft--;\n" + code[head];
+        stateWords = w;
+    }
+
     string translate() {
         analyse();
         Vec<string> code;
+        Vec<char> writes;                               // blocks that store to buffers
+        bool any = false;
         for (auto& b : e.blocks) {
+            writesMemory = false;
             string o;
             for (auto& s : b.code) {
                 string x;
@@ -1615,8 +1797,14 @@ struct Translator {
                 o += x + "\n";
             }
             code.push_back(o);
+            writes.push_back(writesMemory);
+            any |= writesMemory;
         }
+        writesMemory = any;
         Structurizer st(e.blocks, code, [&](const string& g) { return cond(g); });
+        if (cx.pausable) {
+            pausePoint(st, writes, code);
+        }
         string body = st.run();
         string o = "void " + cx.fn + "(";
         for (size_t i = 0; i < e.params.size(); i++) {
@@ -1660,7 +1848,7 @@ layout(buffer_reference,scalar,buffer_reference_align=4) buffer M64{uvec2 v;};
 layout(buffer_reference,scalar,buffer_reference_align=2) buffer M16{uint16_t v;};
 layout(buffer_reference,scalar,buffer_reference_align=1) buffer M8{uint8_t v;};
 layout(set=0,binding=0,std430) readonly buffer VB{uint v[];} V;
-layout(push_constant) uniform PC{uvec2 origin;uvec2 dim;uint extra;} pc;
+layout(push_constant) uniform PC{uvec2 origin;uvec2 dim;uint extra;uint more;uint64_t state;uint samples;uint stride;uint rows;} pc;
 spirv_instruction(set="GLSL.std.450",id=79) float nmin(float a,float b);
 spirv_instruction(set="GLSL.std.450",id=80) float nmax(float a,float b);
 uint f2u(float x){return x>0.0?(x>=4294967040.0?4294967295u:uint(x)):0u;}
@@ -1670,6 +1858,12 @@ uint64_t bufGet(uint r,uint es,uint64_t x,uint64_t y,uint64_t z){
 uint w=V.v[r+2u],h=V.v[r+3u],d=V.v[r+4u];
 if(x>=uint64_t(w)||y>=uint64_t(h)||z>=uint64_t(d)){return at(0u);}
 return at(r)+uint64_t(es)*(x+uint64_t(w)*(y+uint64_t(h)*z));}
+)";
+
+// one word per pixel after the other, so that neighbours read and write next to each other
+static const char* kStatePrelude = R"(
+bool resume=false,paused=false;uint samplesLeft,stateAt;
+#define STATE(w) M32(pc.state+16ul+uint64_t(stateAt+(w)*pc.stride*pc.rows)*4ul).v
 )";
 
 static const char* kIdPrelude = R"(
@@ -1732,6 +1926,8 @@ struct Linker {
     }
 
     std::map<ProgramInfo*, int> ids;
+    bool writesMemory = false;                  // programs other than ray generation
+    uint32_t stateWords = 0;
 
     string program(const ProgramRef& p, int depth, bool instance, const string& suffix, const string& reportFn = "", const string& rq = "") {
         if (!ids.count(p.get())) {
@@ -1749,11 +1945,15 @@ struct Linker {
         cx.reportFn = reportFn;
         cx.rq = rq;
         cx.rayTypes = rayTypes;
+        cx.pausable = suffix == "g";
         cx.traceFn = [this, depth](int rt) { return traceName(depth, rt); };
         uint32_t off = instance ? out.instanceRecords.at(p.get()) : out.globalRecords.at(p.get());
         cx.varBase = instance ? "giRec+" + itos(off) + "u" : itos(off) + "u";
         try {
-            fns += Translator(*p, cx).translate();
+            Translator t(*p, cx);
+            fns += t.translate();
+            stateWords = std::max(stateWords, t.stateWords);
+            writesMemory |= !cx.pausable && t.writesMemory;
         } catch (std::exception& e) {
             fail(p->mod->file + ":" + p->entry->name + ": " + e.what());
         }
@@ -1952,7 +2152,17 @@ struct Linker {
                 auto t = traceQueue[i];
                 genTrace(t.first, t.second);
             }
-            mainFn = "void main(){uvec2 i=pc.origin+gl_GlobalInvocationID.xy;if(i.x>=pc.dim.x||i.y>=pc.dim.y){return;}\nlaunchIdx[0]=i.x;launchIdx[1]=i.y;launchDim[0]=pc.dim.x;launchDim[1]=pc.dim.y;\n" + p + "();}\n";
+            string setup = "launchIdx[0]=i.x;launchIdx[1]=i.y;launchDim[0]=pc.dim.x;launchDim[1]=pc.dim.y;\n" + p + "();";
+            mainFn = "void main(){uvec2 i=pc.origin+gl_GlobalInvocationID.xy;if(i.x>=pc.dim.x||i.y>=pc.dim.y){return;}\n";
+            if (stateWords && writesMemory) {
+                mainFn += "samplesLeft=0xffffffffu;" + setup + "}\n";
+            } else if (stateWords) {
+                out.stateWords = stateWords;
+                mainFn += "stateAt=gl_GlobalInvocationID.x+gl_GlobalInvocationID.y*pc.stride;\nif(pc.more!=0u){if(STATE(0u)!=0u){return;}resume=true;}\nsamplesLeft=pc.samples;\n" + setup +
+                          "\nSTATE(0u)=paused?0u:1u;if(paused){atomicAdd(M32(pc.state).v,1u);}}\n";
+            } else {
+                mainFn += setup + "}\n";
+            }
         }
         std::map<string, uint32_t> attrs;
         std::map<string, const Symbol*> consts;
@@ -1995,6 +2205,9 @@ struct Linker {
             h += "uint " + n + "[" + itos(a.second) + "];uint S" + n + "[" + itos(a.second) + "];\n";
             sv += "S" + n + "=" + n + ";";
             ld += n + "=S" + n + ";";
+        }
+        if (stateWords) {
+            h += kStatePrelude;
         }
         h += "void saveAttrs(){" + sv + "}\nvoid loadAttrs(){" + ld + "}\nvoid traceNone(vec3 o,vec3 d,float a,float b){}\n";
         for (auto& c : consts) {

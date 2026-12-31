@@ -173,6 +173,9 @@ Bakery's **GPU priority** slider decides how much the bake gives way to the rest
 you don't. "Very high" can make the PC stutter. "Very low" also cuts lightmaps into 32x32 pixel tiles, which can
 make the bake much slower. The setting applies from the next time you click Render.
 
+Steps with many samples per pixel are not cut into small groups of pixels. They stop after a few samples of many pixels and go on in the next piece, so
+that the graphics card stays busy. Area lights cannot do that yet.
+
 With **Log verbosity** set to "Everything", `log.txt` has one line for each step with its duration, the priority, and the longest piece of GPU work.
 
 ## Going back to an earlier version

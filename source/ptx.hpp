@@ -108,7 +108,10 @@ struct LinkOutput {
     uint32_t instanceBase = 0;
     uint32_t instanceStride = 0;
     bool usesTrace = false;
+    uint32_t stateWords = 0;        // per pixel, if the ray generation program can stop in its sampling loop and go on later
 };
+
+static const uint32_t kStateHeaderWords = 4;
 
 static const uint32_t kHeaderWords = 16;
 static const uint32_t kBufferRecordWords = 8;

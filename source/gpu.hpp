@@ -110,7 +110,7 @@ struct Gpu {
         VkCommandBuffer cmd = VK_NULL_HANDLE;
         VkFence fence = VK_NULL_HANDLE;
         bool busy = false;
-        double t0 = 0, pixels = 0;
+        double t0 = 0, pixels = 0, samples = 0;
     };
     Slot slots[kSlots];
     int current = 0;                                    // the slot that is being recorded

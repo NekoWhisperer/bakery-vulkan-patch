@@ -2,6 +2,13 @@
 
 What changed in each version, the newest first. How to go back to an earlier one is in `README.md`.
 
+## 1.0.1
+
+- Bakes with many samples per pixel are much faster. Bounce light, ambient occlusion, sky and most lights were cut into pieces of a few hundred pixels to
+  keep them short, which left most of the graphics card idle. Now a piece covers many pixels and a few samples, and the next piece goes on from there.
+  Area lights still work the old way.
+- With **Log verbosity** set to "Everything", `log.txt` also says how many launches ran a few samples at a time.
+
 ## 1.0.0
 
 - The folders `oidn-2.4.1` and `oidn-2.5.1` stay in `Assets/BakeryVulkan/Files`, and OpenImageDenoise2 loads them from there. If an
