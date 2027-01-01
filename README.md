@@ -158,6 +158,17 @@ on Vulkan. Only the features that Bakery ties to OptiX 9 are missing: caustics a
   `BAKERYVK_DENOISER=cpu` and `BAKERYVK_LOG=debug` work too.
 - If the window is missing from the menu, Unity could not compile it, usually because another script has an error. See the Console.
 
+## Bake times
+
+Bake times vary a lot, even between two cards of the same model. They depend on:
+
+- your graphics card and its driver
+- the scene: its size, its lights, and how many cut-out or transparent materials it has
+- the bake settings: texels per unit, samples, bounces and GPU priority
+- other programs that use the graphics card during the bake, such as a game
+
+Any bake time mentioned for this project is an example from one PC, not a promise. A similar NVIDIA card may be faster.
+
 ## GPU priority
 
 Bakery's **GPU priority** slider decides how much the bake gives way to the rest of the PC:
