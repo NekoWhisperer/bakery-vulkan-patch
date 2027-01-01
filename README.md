@@ -94,6 +94,7 @@ If Bakery says "This scene has RTX disabled", choose **Always enable**.
   missing, the choice is automatic, and the log says so.
 - **OpenImageDenoise2 runs on:** the GPU, or always the CPU.
 - **Log verbosity:** errors only, or everything. Choose "Everything" before you send a log about speed.
+- **Credits and licenses**, at the bottom: who made this tool and the projects it includes, with a button for each license text.
 
 The settings are in `%LOCALAPPDATA%\BakeryVulkan\settings.txt` and count for every project. "Files in use" is different: it
 is stored per project.
@@ -333,7 +334,7 @@ their own licenses.
 ## Third-party licenses
 
 The DLLs contain code from these projects. Their license texts are in `licenses` in the repository, and in
-`Assets/BakeryVulkan` in the Unity package.
+`Assets/BakeryVulkan` in the Unity package. **Credits and licenses** in the settings window opens them.
 
 - glslang 15.1.0, including the Khronos SPIR-V headers
 - Vulkan-Headers 1.3.296

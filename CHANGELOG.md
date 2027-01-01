@@ -2,6 +2,11 @@
 
 What changed in each version, the newest first. How to go back to an earlier one is in `README.md`.
 
+## 1.0.2
+
+- The settings window has a button **Credits and licenses** at the bottom. It shows who made this tool and which projects it includes, and opens their
+  license texts.
+
 ## 1.0.1
 
 - Bakes with many samples per pixel are much faster. Bounce light, ambient occlusion, sky and most lights were cut into pieces of a few hundred pixels to

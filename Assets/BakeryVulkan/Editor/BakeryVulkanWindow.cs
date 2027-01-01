@@ -20,6 +20,20 @@ public class BakeryVulkanWindow : EditorWindow {
     const string kDenoiserLabel = "OpenImageDenoise2 runs on";
     static readonly string[] kDenoiserModes = {"GPU, or CPU if that fails", "CPU only"};
     const int kTestSeconds = 120;
+    // Title, text, and then a label and a file in Assets/BakeryVulkan for each button
+    static readonly string[][] kCredits = {
+        new string[] {"BakeryVulkan", "Idea, direction and testing by NekoWhisperer. Code by Claude (Anthropic's AI).\nCopyright 2026 NekoWhisperer. Apache License 2.0.",
+            "License", "LICENSE.txt", "Notice", "NOTICE.txt"},
+        new string[] {"Open Image Denoise 2.4.1 and 2.5.1", "By Intel. Apache License 2.0. Unchanged files of the official builds.",
+            "License", "LICENSE-OpenImageDenoise.txt", "Third-party parts", "LICENSE-OpenImageDenoise-third-party.txt"},
+        new string[] {"oneTBB", "By Intel. Apache License 2.0. Comes with Open Image Denoise.",
+            "License", "LICENSE-OpenImageDenoise.txt", "Third-party parts", "LICENSE-oneTBB-third-party.txt"},
+        new string[] {"glslang 15.1.0", "By the Khronos Group and others. Several licenses.", "Licenses", "LICENSE-glslang.txt"},
+        new string[] {"SPIR-V Headers", "By the Khronos Group and others. Comes with glslang.", "License", "LICENSE-SPIRV-Headers.txt"},
+        new string[] {"Vulkan-Headers 1.3.296", "By the Khronos Group. Apache License 2.0.", "License", "LICENSE-Vulkan-Headers.txt"},
+        new string[] {"GCC 13.2.0 runtime libraries", "By the Free Software Foundation. GPL 3 with the GCC Runtime Library Exception.", "License", "LICENSE-GCC-runtime.txt"},
+        new string[] {"MinGW-w64 11.0.1 runtime and winpthreads", "By the MinGW-w64 project. Several licenses.", "Licenses", "LICENSE-MinGW-w64.txt"},
+    };
 
     readonly List<Card> cards = new List<Card>();
     string gpu = "", gpuName = "", message = "", broken = "";
@@ -28,7 +42,8 @@ public class BakeryVulkanWindow : EditorWindow {
     List<string> missingOriginals = new List<string>();
     Process test;
     DateTime testStart;
-    Vector2 scroll;
+    Vector2 scroll, creditsScroll;
+    bool showCredits;
 
 #if BAKERY_TOOLSMENU
     [MenuItem("Tools/Bakery/Vulkan settings", false, 60)]
@@ -326,7 +341,45 @@ public class BakeryVulkanWindow : EditorWindow {
         }
     }
 
+    static void OpenLicense(string name) {
+        string path = Path.Combine(Application.dataPath, "BakeryVulkan/" + name);
+        if (File.Exists(path)) {
+            EditorUtility.OpenWithDefaultApp(path);
+        } else {
+            EditorUtility.DisplayDialog("BakeryVulkan", "Assets/BakeryVulkan/" + name + " is missing. Import the package of BakeryVulkan again.", "OK");
+        }
+    }
+
+    void Credits() {
+        creditsScroll = EditorGUILayout.BeginScrollView(creditsScroll);
+        for (int i = 0; i < kCredits.Length; i++) {
+            string[] c = kCredits[i];
+            EditorGUILayout.LabelField(c[0], EditorStyles.boldLabel);
+            EditorGUILayout.LabelField(c[1], EditorStyles.wordWrappedLabel);
+            EditorGUILayout.BeginHorizontal();
+            for (int k = 2; k < c.Length; k += 2) {
+                if (GUILayout.Button(c[k], GUILayout.Width(130))) {
+                    OpenLicense(c[k + 1]);
+                }
+            }
+            EditorGUILayout.EndHorizontal();
+            EditorGUILayout.Space();
+            if (i == 0) {
+                EditorGUILayout.LabelField("An unofficial project, not made, endorsed or supported by the developer of Bakery, NVIDIA, AMD or Intel. It includes parts of the projects below.", EditorStyles.wordWrappedLabel);
+                EditorGUILayout.Space();
+            }
+        }
+        EditorGUILayout.EndScrollView();
+        if (GUILayout.Button("Back to the settings")) {
+            showCredits = false;
+        }
+    }
+
     void OnGUI() {
+        if (showCredits) {
+            Credits();
+            return;
+        }
         scroll = EditorGUILayout.BeginScrollView(scroll);
         // The default width cuts off the longest label.
         EditorGUIUtility.labelWidth = EditorStyles.label.CalcSize(new GUIContent(kDenoiserLabel)).x + 10;
@@ -383,6 +436,10 @@ public class BakeryVulkanWindow : EditorWindow {
             EditorGUILayout.HelpBox(message, MessageType.Error);
         }
         EditorGUILayout.EndScrollView();
+        // Outside the scroll view, so it is always at the bottom of the window.
+        if (GUILayout.Button("Credits and licenses")) {
+            showCredits = true;
+        }
     }
 
     // Returns whether the settings below it count.
