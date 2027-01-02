@@ -1,9 +1,17 @@
 # Builds the .unitypackage and the .zip from source and puts them into a draft release. A draft is only visible to
 # people who can write to the repository. Test the files, then publish it on the Releases page.
-# Runs only when a version tag is pushed: v1.1.0 makes a release, v1.1.0-beta.1 a pre-release. The numbers must be the ones
-# in the file VERSION. Every other push gets a test build, see test-build.yml.
+# Started by hand under Actions > Release > Run workflow. It takes the version from the file VERSION, and makes the tag itself
+# once the build has worked. Pushing a version tag does the same: v1.1.0 makes a release, v1.1.0-beta.1 a pre-release. The
+# numbers must be the ones in the file VERSION. Every other push gets a test build, see test-build.yml.
 name: Release
 on:
+  workflow_dispatch:
+    inputs:
+      kind:
+        description: "What to build (the numbers come from the file VERSION)"
+        type: choice
+        options: [release, beta]
+        default: release
   push:
     tags: ["v[0-9]*"]
 permissions:
@@ -12,6 +20,9 @@ permissions:
   id-token: write
   attestations: write
   artifact-metadata: write
+# A second click waits for the first one.
+concurrency:
+  group: release-${{ github.ref }}
 jobs:
   release:
     runs-on: ubuntu-24.04
@@ -20,12 +31,51 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          # all tags, to see which versions exist
+          fetch-depth: 0
+      - name: Choose the version
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          KIND: ${{ inputs.kind }}
+        run: |
+          stop() {
+              echo "::error::$1"
+              exit 1
+          }
+          if [ "$GITHUB_EVENT_NAME" = push ]; then
+              tag=$GITHUB_REF_NAME
+          else
+              if [ "$GITHUB_REF" != refs/heads/main ]; then
+                  stop "Choose the branch main under \"Use workflow from\""
+              fi
+              tag=v$(cat VERSION)
+              # A tag on this same commit is fine: an earlier run made it, and its draft gets the new files.
+              if [ -n "$(git tag --list "$tag")" ] && { [ "$KIND" = beta ] || [ "$(git rev-parse "$tag^{commit}")" != "$GITHUB_SHA" ]; }; then
+                  stop "The tag $tag exists already. Put the next version into the file VERSION, then run this again"
+              fi
+              if [ "$KIND" = beta ]; then
+                  last=$(git tag --list "$tag-beta.*" --sort=-version:refname | head -n 1)
+                  if [ -z "$last" ]; then
+                      tag=$tag-beta.1
+                  elif [ "$(git rev-parse "$last^{commit}")" = "$GITHUB_SHA" ]; then
+                      tag=$last
+                  else
+                      tag=$tag-beta.$((${last##*.} + 1))
+                  fi
+              fi
+          fi
+          if [ "$(gh release view "$tag" --json isDraft --jq .isDraft 2>/dev/null)" = false ]; then
+              stop "Release $tag is published already"
+          fi
+          echo "This build is $tag"
+          echo "TAG=$tag" >> "$GITHUB_ENV"
       - name: Install the compiler
         run: |
           sudo apt-get update
           sudo apt-get install -y g++-mingw-w64-x86-64-posix binutils-mingw-w64-x86-64 cmake ninja-build unzip
       - name: Build
-        run: tools/build_release.sh
+        run: python3 tools/build_release.py --version "${TAG#v}"
       # GitHub offers this for private repositories only with Enterprise Cloud. Anyone can check a downloaded file with
       # gh attestation verify <file> --repo <owner>/<repository>
       - name: Attest where the files come from
@@ -41,11 +91,7 @@ jobs:
           GH_REPO: ${{ github.repository }}
           PRIVATE: ${{ github.event.repository.private }}
         run: |
-          tag=v$(cat out/version.txt)
-          if [ "$GITHUB_REF_NAME" != "$tag" ]; then
-              echo "::error::The tag is $GITHUB_REF_NAME, but the build is $tag"
-              exit 1
-          fi
+          tag=$TAG
           # a hyphen means that the version is not final
           case $tag in *-*) prerelease=true ;; *) prerelease=false ;; esac
           url=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY
@@ -62,6 +108,11 @@ jobs:
               fi
           } > notes.md
           files=(out/*.unitypackage out/*.zip out/SHA256SUMS-*.txt)
+          # Made before the draft: if publishing the draft made the tag, that would start this workflow again.
+          # A tag made with this token does not start it.
+          if [ -z "$(git tag --list "$tag")" ]; then
+              gh api "repos/$GH_REPO/git/refs" -f ref="refs/tags/$tag" -f sha="$GITHUB_SHA" --silent
+          fi
           if draft=$(gh release view "$tag" --json isDraft --jq .isDraft 2>/dev/null); then
               if [ "$draft" != true ]; then
                   echo "::error::Release $tag is published already"

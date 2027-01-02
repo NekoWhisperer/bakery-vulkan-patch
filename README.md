@@ -314,14 +314,23 @@ What starts the build decides which kind it is:
 
 | | Test build | Beta version | Release |
 |---|---|---|---|
-| Started by | a push to `main`, a pull request, or by hand under **Actions** | a tag such as `v1.1.0-beta.1` | a tag such as `v1.1.0` |
+| Started by | a push to `main`, a pull request, or by hand under **Actions** | the button below, or a tag such as `v1.1.0-beta.1` | the button below, or a tag such as `v1.1.0` |
 | Version | `1.1.0-dev.52+ce818b1` | `1.1.0-beta.1` | `1.1.0` |
 | Where the files are | on the page of the run under **Actions**, for 5 days | Releases, marked as pre-release | Releases |
 
 The file `VERSION` has the version that is being worked on, here `1.1.0`. A tag with other numbers stops the build.
 After the release `1.1.0`, test builds are called `1.1.1-dev` by themselves, so change `VERSION` only for the next release.
 
-For the last two, the workflow `Release` makes a draft release, and its notes link the commit and the build run.
+To make a release or a beta version on GitHub, without any commands:
+
+1. Put the new version into `VERSION` and describe it in `CHANGELOG.md`, both on `main`. For the next beta of the same version, leave `VERSION` as it is.
+2. Open **Actions > Release > Run workflow**. Leave the branch on `main`, choose **release** or **beta**, and click **Run workflow**.
+3. When the run is done, the draft is under **Releases**. Betas are numbered by themselves: `beta.1`, then `beta.2`.
+
+The button makes the tag only after the build has worked. If you find a mistake in the draft of a release, delete the draft
+and its tag on GitHub, fix the mistake, and click the button again. For a beta, just make the next one.
+
+For both, the workflow `Release` makes a draft release, and its notes link the commit and the build run.
 In a public repository it also signs where the files come from: `gh attestation verify <file> --repo NekoWhisperer/bakery-vulkan-patch` checks that.
 Test the files, then publish the draft. GitHub adds the source code as a
 zip itself.
